@@ -1,4 +1,4 @@
-// rail_api.js（JSONP対応・完全オンライン通信 ＋ 支線分割 ＋ 灰色線形100%完全一致トレース版）
+// rail_api.js（JSONP対応・完全オンライン通信 ＋ 支線分割 ＋ 生OSM線路描画 ＋ 高耐性ダイクストラトレース版）
 (function () {
   'use strict';
 
@@ -46,8 +46,7 @@
 
   const virtualLineMap = new Map();
   let currentLineStations = [];
-  let cachedGrayPolyline = []; // 灰色で描画した全線座標配列
-  let stationCoordOffsets = []; // 各駅が cachedGrayPolyline の何番目のインデックスに対応するか
+  let currentRawRailElements = []; // Overpassから取得した生の鉄道要素を保持
 
   function fetchHeartRailsJSONP(method, params = {}) {
     return new Promise((resolve, reject) => {
@@ -107,7 +106,8 @@
   async function fetchOverpassWays(query) {
     const urls = [
       'https://overpass-api.de/api/interpreter',
-      'https://overpass.private.coffee/api/interpreter'
+      'https://overpass.private.coffee/api/interpreter',
+      'https://lz4.overpass-api.de/api/interpreter'
     ];
     for (const url of urls) {
       try {
@@ -122,20 +122,30 @@
     return { elements: [] };
   }
 
-  function sqDist(lat1, lon1, lat2, lon2) {
-    const dLat = lat1 - lat2;
-    const dLon = (lon1 - lon2) * Math.cos(lat1 * Math.PI / 180);
-    return dLat * dLat + dLon * dLon;
+  // 2点間の概算距離（メートル単位）
+  function meterDist(lat1, lon1, lat2, lon2) {
+    const R = 6371000;
+    const dLat = (lat2 - lat1) * Math.PI / 180;
+    const dLon = (lon2 - lon1) * Math.PI / 180 * Math.cos(((lat1 + lat2) / 2) * Math.PI / 180);
+    return R * Math.sqrt(dLat * dLat + dLon * dLon);
   }
 
-  // 全駅を通る1本のポリラインを構築しつつ、各駅に対応する配列インデックスを正確に記録する
-  function traceRailwayPath(elements, targetStations) {
+  // 生のOSM鉄道データからグラフを構築し、途切れを自動ブリッジして駅間をダイクストラ探索
+  function traceSegmentOnRawWays(elements, targetStations) {
     const nodes = new Map();
     const adj = new Map();
+    const degree = new Map();
 
     elements.forEach(el => {
       if (el.type === 'node') nodes.set(el.id, [el.lat, el.lon]);
     });
+
+    function addEdge(u, v, w) {
+      if (!adj.has(u)) adj.set(u, []);
+      if (!adj.has(v)) adj.set(v, []);
+      adj.get(u).push({ to: v, w });
+      adj.get(v).push({ to: u, w });
+    }
 
     elements.forEach(el => {
       if (el.type === 'way' && Array.isArray(el.nodes)) {
@@ -145,44 +155,79 @@
           const pu = nodes.get(u);
           const pv = nodes.get(v);
           if (!pu || !pv) continue;
-          const w = Math.sqrt(sqDist(pu[0], pu[1], pv[0], pv[1]));
-          if (!adj.has(u)) adj.set(u, []);
-          if (!adj.has(v)) adj.set(v, []);
-          adj.get(u).push({ to: v, w });
-          adj.get(v).push({ to: u, w });
+          const w = meterDist(pu[0], pu[1], pv[0], pv[1]);
+          addEdge(u, v, w);
+          degree.set(u, (degree.get(u) || 0) + 1);
+          degree.set(v, (degree.get(v) || 0) + 1);
         }
       }
     });
 
-    function nearestRailNode(lat, lon) {
-      if (adj.size === 0) return null;
-      let bestId = null;
-      let bestD = 0.008 * 0.008; // 約800m以内
-      for (const id of adj.keys()) {
+    if (adj.size === 0) return null;
+
+    // 途切れたwayの端点同士（80m以内）を自動ブリッジ接続して分断を防ぐ
+    const endpoints = [];
+    for (const [id, deg] of degree.entries()) {
+      if (deg === 1) {
         const p = nodes.get(id);
-        const d = sqDist(lat, lon, p[0], p[1]);
-        if (d < bestD) {
-          bestD = d;
-          bestId = id;
+        if (p) endpoints.push({ id, lat: p[0], lon: p[1] });
+      }
+    }
+    for (let i = 0; i < endpoints.length; i++) {
+      for (let j = i + 1; j < endpoints.length; j++) {
+        const a = endpoints[i];
+        const b = endpoints[j];
+        if (Math.abs(a.lat - b.lat) > 0.001 || Math.abs(a.lon - b.lon) > 0.001) continue;
+        const d = meterDist(a.lat, a.lon, b.lat, b.lon);
+        if (d > 0 && d <= 80) {
+          addEdge(a.id, b.id, d * 1.5);
         }
       }
-      return bestId;
     }
 
-    function shortestPath(startId, goalId) {
-      if (!startId || !goalId) return null;
-      if (startId === goalId) return [nodes.get(startId)];
-      const dist = new Map([[startId, 0]]);
+    // 駅座標から半径1500m以内の最寄り線路ノードを複数候補取得（上下線・別ホーム対策）
+    function candidateRailNodes(lat, lon, limit = 4) {
+      const list = [];
+      for (const id of adj.keys()) {
+        const p = nodes.get(id);
+        if (Math.abs(lat - p[0]) > 0.015 || Math.abs(lon - p[1]) > 0.018) continue;
+        const d = meterDist(lat, lon, p[0], p[1]);
+        if (d <= 1500) list.push({ id, d });
+      }
+      list.sort((a, b) => a.d - b.d);
+      return list.slice(0, limit);
+    }
+
+    function shortestPath(startCands, goalCands) {
+      if (!startCands.length || !goalCands.length) return null;
+      const goalMap = new Map(goalCands.map(g => [g.id, g.d]));
+      const dist = new Map();
       const prev = new Map();
       const visited = new Set();
-      const pq = [{ id: startId, d: 0 }];
+      const pq = [];
+
+      startCands.forEach(s => {
+        dist.set(s.id, s.d);
+        pq.push({ id: s.id, d: s.d });
+      });
+
+      let bestGoal = null;
+      let bestTotal = Infinity;
 
       while (pq.length > 0) {
         pq.sort((a, b) => a.d - b.d);
         const { id: u, d } = pq.shift();
         if (visited.has(u)) continue;
         visited.add(u);
-        if (u === goalId) break;
+
+        if (goalMap.has(u)) {
+          const total = d + goalMap.get(u);
+          if (total < bestTotal) {
+            bestTotal = total;
+            bestGoal = u;
+          }
+          if (d > bestTotal) break;
+        }
 
         for (const edge of (adj.get(u) || [])) {
           if (visited.has(edge.to)) continue;
@@ -195,9 +240,9 @@
         }
       }
 
-      if (!prev.has(goalId)) return null;
+      if (bestGoal === null) return null;
       const path = [];
-      let curr = goalId;
+      let curr = bestGoal;
       while (curr !== undefined) {
         path.push(nodes.get(curr));
         curr = prev.get(curr);
@@ -206,35 +251,23 @@
     }
 
     const fullCoords = [];
-    const offsets = [];
-
     for (let i = 0; i < targetStations.length - 1; i++) {
       const stA = targetStations[i];
       const stB = targetStations[i + 1];
-      const nA = nearestRailNode(stA.lat, stA.lon);
-      const nB = nearestRailNode(stB.lat, stB.lon);
-      const seg = shortestPath(nA, nB);
+      const cA = candidateRailNodes(stA.lat, stA.lon);
+      const cB = candidateRailNodes(stB.lat, stB.lon);
+      const seg = shortestPath(cA, cB);
 
       if (seg && seg.length > 0) {
-        if (fullCoords.length === 0) {
-          offsets.push(0);
-          fullCoords.push(...seg);
-        } else {
-          seg.shift();
-          fullCoords.push(...seg);
-        }
-        offsets.push(fullCoords.length - 1);
+        if (fullCoords.length > 0) seg.shift();
+        fullCoords.push(...seg);
       } else {
-        if (fullCoords.length === 0) {
-          offsets.push(0);
-          fullCoords.push([stA.lat, stA.lon]);
-        }
+        if (fullCoords.length === 0) fullCoords.push([stA.lat, stA.lon]);
         fullCoords.push([stB.lat, stB.lon]);
-        offsets.push(fullCoords.length - 1);
       }
     }
 
-    return { fullCoords, offsets };
+    return fullCoords.length > 1 ? fullCoords : null;
   }
 
   window.handleLocalOverpass = async function (query) {
@@ -278,8 +311,7 @@
       const info = virtualLineMap.get(vId);
       if (!info) return { elements: [] };
 
-      cachedGrayPolyline = [];
-      stationCoordOffsets = [];
+      currentRawRailElements = [];
 
       const stData = await fetchHeartRailsJSONP('getStations', { line: info.rawName });
       let rawStations = (stData.response && stData.response.station) || [];
@@ -310,24 +342,15 @@
         tags: { name: st.name, railway: 'station', seq: st.seq }
       }));
 
+      // ★ 灰色の線形は生のOSM鉄道wayをそのまま返す（直線に潰さない）
       if (currentLineStations.length >= 2) {
         const lats = currentLineStations.map(e => e.lat);
         const lons = currentLineStations.map(e => e.lon);
-        const pad = 0.02;
-        const railQuery = `[out:json][timeout:20];way["railway"~"^(rail|subway|light_rail|monorail|tram)$"](${Math.min(...lats) - pad},${Math.min(...lons) - pad},${Math.max(...lats) + pad},${Math.max(...lons) + pad});(._;>;);out body;`;
+        const pad = 0.015;
+        const railQuery = `[out:json][timeout:25];way["railway"~"^(rail|subway|light_rail|monorail|tram)$"]["service"!~"^(yard|siding|spur)$"](${Math.min(...lats) - pad},${Math.min(...lons) - pad},${Math.max(...lats) + pad},${Math.max(...lons) + pad});(._;>;);out body;`;
         const railData = await fetchOverpassWays(railQuery);
-        const { fullCoords, offsets } = traceRailwayPath(railData.elements || [], currentLineStations);
-
-        if (fullCoords.length > 1) {
-          cachedGrayPolyline = fullCoords;
-          stationCoordOffsets = offsets;
-
-          const fakeNodeIds = fullCoords.map((_, i) => 900000 + i);
-          fullCoords.forEach((pt, i) => {
-            elements.push({ type: 'node', id: fakeNodeIds[i], lat: pt[0], lon: pt[1] });
-          });
-          elements.push({ type: 'way', id: 888888, nodes: fakeNodeIds });
-        }
+        currentRawRailElements = railData.elements || [];
+        elements.push(...currentRawRailElements);
       }
 
       return { elements };
@@ -336,23 +359,31 @@
     return { elements: [] };
   };
 
-  // ★ 記録時に呼ばれる：灰色ポリラインから該当駅間のインデックス範囲をそのまま切り出す
-  window.findKsjPath = async function () {
+  // ★ 記録時に呼ばれる：選択区間（from〜to）の通過駅リストに沿って生OSM線路をトレース
+  window.findKsjPath = async function (lat1, lon1, lat2, lon2) {
     const fromEl = document.getElementById('from');
     const toEl = document.getElementById('to');
-    if (!fromEl || !toEl || cachedGrayPolyline.length < 2) return null;
+    if (!fromEl || !toEl || currentLineStations.length < 2) return null;
 
     const idxA = fromEl.selectedIndex;
     const idxB = toEl.selectedIndex;
+    if (idxA < 0 || idxB < 0 || idxA === idxB) return null;
+
     const startIdx = Math.min(idxA, idxB);
     const endIdx = Math.max(idxA, idxB);
+    const targetStations = currentLineStations.slice(startIdx, endIdx + 1);
 
-    const coordStart = stationCoordOffsets[startIdx];
-    const coordEnd = stationCoordOffsets[endIdx];
-
-    if (typeof coordStart === 'number' && typeof coordEnd === 'number' && coordEnd > coordStart) {
-      return cachedGrayPolyline.slice(coordStart, coordEnd + 1);
+    // もし路線選択時にOverpassが混雑していて生データが取れていなかった場合、この区間のBBoxだけで再取得
+    let rawElements = currentRawRailElements;
+    if (!rawElements || rawElements.length === 0) {
+      const lats = targetStations.map(s => s.lat);
+      const lons = targetStations.map(s => s.lon);
+      const pad = 0.02;
+      const q = `[out:json][timeout:25];way["railway"~"^(rail|subway|light_rail|monorail|tram)$"]["service"!~"^(yard|siding|spur)$"](${Math.min(...lats) - pad},${Math.min(...lons) - pad},${Math.max(...lats) + pad},${Math.max(...lons) + pad});(._;>;);out body;`;
+      const data = await fetchOverpassWays(q);
+      rawElements = data.elements || [];
     }
-    return null;
+
+    return traceSegmentOnRawWays(rawElements, targetStations);
   };
 })();
