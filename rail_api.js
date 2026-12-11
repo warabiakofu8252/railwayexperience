@@ -1,4 +1,4 @@
-// rail_api.js（JSONP対応・完全オンライン通信 ＋ 支線分割 ＋ 線路カーブ自動トレース版）
+// rail_api.js（JSONP対応・完全オンライン通信 ＋ 支線分割 ＋ 灰色線形100%完全一致トレース版）
 (function () {
   'use strict';
 
@@ -46,8 +46,9 @@
 
   const virtualLineMap = new Map();
   let currentLineStations = [];
+  let cachedGrayPolyline = []; // 灰色で描画した全線座標配列
+  let stationCoordOffsets = []; // 各駅が cachedGrayPolyline の何番目のインデックスに対応するか
 
-  // CORS制限を回避してHeartRails Express APIを叩くJSONPヘルパー
   function fetchHeartRailsJSONP(method, params = {}) {
     return new Promise((resolve, reject) => {
       const cbName = 'hr_cb_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
@@ -85,7 +86,6 @@
     });
   }
 
-  // 全国9エリアから全路線一覧を一括取得してキャッシュ
   let cachedAllLines = null;
   async function getAllLines() {
     if (cachedAllLines) return cachedAllLines;
@@ -128,6 +128,7 @@
     return dLat * dLat + dLon * dLon;
   }
 
+  // 全駅を通る1本のポリラインを構築しつつ、各駅に対応する配列インデックスを正確に記録する
   function traceRailwayPath(elements, targetStations) {
     const nodes = new Map();
     const adj = new Map();
@@ -153,11 +154,10 @@
       }
     });
 
-    if (adj.size === 0) return null;
-
     function nearestRailNode(lat, lon) {
+      if (adj.size === 0) return null;
       let bestId = null;
-      let bestD = 0.005 * 0.005;
+      let bestD = 0.008 * 0.008; // 約800m以内
       for (const id of adj.keys()) {
         const p = nodes.get(id);
         const d = sqDist(lat, lon, p[0], p[1]);
@@ -206,26 +206,39 @@
     }
 
     const fullCoords = [];
+    const offsets = [];
+
     for (let i = 0; i < targetStations.length - 1; i++) {
       const stA = targetStations[i];
       const stB = targetStations[i + 1];
       const nA = nearestRailNode(stA.lat, stA.lon);
       const nB = nearestRailNode(stB.lat, stB.lon);
       const seg = shortestPath(nA, nB);
+
       if (seg && seg.length > 0) {
-        if (fullCoords.length > 0) seg.shift();
-        fullCoords.push(...seg);
+        if (fullCoords.length === 0) {
+          offsets.push(0);
+          fullCoords.push(...seg);
+        } else {
+          seg.shift();
+          fullCoords.push(...seg);
+        }
+        offsets.push(fullCoords.length - 1);
       } else {
-        if (fullCoords.length === 0) fullCoords.push([stA.lat, stA.lon]);
+        if (fullCoords.length === 0) {
+          offsets.push(0);
+          fullCoords.push([stA.lat, stA.lon]);
+        }
         fullCoords.push([stB.lat, stB.lon]);
+        offsets.push(fullCoords.length - 1);
       }
     }
 
-    return fullCoords.length > 1 ? fullCoords : null;
+    return { fullCoords, offsets };
   }
 
   window.handleLocalOverpass = async function (query) {
-    // 1. 路線検索クエリ判定（input#route の値を直接優先参照しつつクエリからも抽出）
+    // 1. 路線検索
     if (query.includes('out tags;')) {
       const inputEl = document.getElementById('route');
       let keyword = inputEl ? inputEl.value.trim() : '';
@@ -265,6 +278,9 @@
       const info = virtualLineMap.get(vId);
       if (!info) return { elements: [] };
 
+      cachedGrayPolyline = [];
+      stationCoordOffsets = [];
+
       const stData = await fetchHeartRailsJSONP('getStations', { line: info.rawName });
       let rawStations = (stData.response && stData.response.station) || [];
 
@@ -300,11 +316,14 @@
         const pad = 0.02;
         const railQuery = `[out:json][timeout:20];way["railway"~"^(rail|subway|light_rail|monorail|tram)$"](${Math.min(...lats) - pad},${Math.min(...lons) - pad},${Math.max(...lats) + pad},${Math.max(...lons) + pad});(._;>;);out body;`;
         const railData = await fetchOverpassWays(railQuery);
-        const traced = traceRailwayPath(railData.elements || [], currentLineStations);
+        const { fullCoords, offsets } = traceRailwayPath(railData.elements || [], currentLineStations);
 
-        if (traced) {
-          const fakeNodeIds = traced.map((_, i) => 900000 + i);
-          traced.forEach((pt, i) => {
+        if (fullCoords.length > 1) {
+          cachedGrayPolyline = fullCoords;
+          stationCoordOffsets = offsets;
+
+          const fakeNodeIds = fullCoords.map((_, i) => 900000 + i);
+          fullCoords.forEach((pt, i) => {
             elements.push({ type: 'node', id: fakeNodeIds[i], lat: pt[0], lon: pt[1] });
           });
           elements.push({ type: 'way', id: 888888, nodes: fakeNodeIds });
@@ -317,7 +336,23 @@
     return { elements: [] };
   };
 
+  // ★ 記録時に呼ばれる：灰色ポリラインから該当駅間のインデックス範囲をそのまま切り出す
   window.findKsjPath = async function () {
+    const fromEl = document.getElementById('from');
+    const toEl = document.getElementById('to');
+    if (!fromEl || !toEl || cachedGrayPolyline.length < 2) return null;
+
+    const idxA = fromEl.selectedIndex;
+    const idxB = toEl.selectedIndex;
+    const startIdx = Math.min(idxA, idxB);
+    const endIdx = Math.max(idxA, idxB);
+
+    const coordStart = stationCoordOffsets[startIdx];
+    const coordEnd = stationCoordOffsets[endIdx];
+
+    if (typeof coordStart === 'number' && typeof coordEnd === 'number' && coordEnd > coordStart) {
+      return cachedGrayPolyline.slice(coordStart, coordEnd + 1);
+    }
     return null;
   };
 })();

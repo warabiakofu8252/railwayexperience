@@ -92,7 +92,7 @@ document.addEventListener('leaflet-ready', () => {
       }[c]));
     }
 
-    // ★ Pythonサーバーの代わりに rail_api.js の関数を直接呼び出す
+    // rail_api.js の handleLocalOverpass を呼び出す
     async function overpass(query) {
       if (typeof handleLocalOverpass === 'function') {
         return await handleLocalOverpass(query);
@@ -388,25 +388,29 @@ document.addEventListener('leaflet-ready', () => {
       const segmentRate = Number(((passedCount / totalStations) * 100).toFixed(1));
 
       let paths = [];
-      const base = preview.flatMap(layer => layer.getLayers()).filter(l => l instanceof L.Polyline);
-      const candidates = base.map(l => l.getLatLngs().map(p => [p.lat, p.lng])).filter(c => c.length > 1);
 
-      if (candidates.length) {
-        const pa = projectStation(a, candidates),
-          pb = projectStation(b, candidates);
-        if (pa && pb && pa.line === pb.line && pa.dist <= 0.03 && pb.dist <= 0.03) {
-          paths = [sliceLine(pa.line, pa, pb)];
-        }
-      }
-
-      // ★ Pythonサーバーの代わりに rail_api.js の findKsjPath を直接呼び出す
-      if (!paths.length && typeof findKsjPath === 'function') {
+      // ★ 1. まず rail_api.js がキャッシュしている灰色ポリラインからの正確な切り出しを最優先する
+      if (typeof findKsjPath === 'function') {
         try {
           const path = await findKsjPath(a.lat, a.lon, b.lat, b.lon);
           if (path && path.length > 1) paths = [path];
         } catch (e) {}
       }
 
+      // 2. フォールバック：previewポリラインからの投影スライス
+      if (!paths.length) {
+        const base = preview.flatMap(layer => layer.getLayers()).filter(l => l instanceof L.Polyline);
+        const candidates = base.map(l => l.getLatLngs().map(p => [p.lat, p.lng])).filter(c => c.length > 1);
+        if (candidates.length) {
+          const pa = projectStation(a, candidates),
+            pb = projectStation(b, candidates);
+          if (pa && pb && pa.line === pb.line) {
+            paths = [sliceLine(pa.line, pa, pb)];
+          }
+        }
+      }
+
+      // 3. 最終フォールバック：駅座標を結ぶ直線
       if (!paths.length) {
         paths = [passedIndices.map(i => [stations[i].lat, stations[i].lon])];
       }
@@ -539,7 +543,7 @@ document.addEventListener('leaflet-ready', () => {
         del.onclick = () => {
           rides = rides.filter(x => x.id !== r.id);
           rideLayers.filter(x => x.id === r.id).forEach(x => map.removeLayer(x.layer));
-          rideLayers = rideLayers.filter(x => x.id !== r.id);
+          rideLayers = rideLayers.filter(x => x.id === r.id);
           persist();
           const curLine = lines[Number($('line').value)];
           if (curLine) renderStationMarkers(curLine.tags.name);
@@ -586,6 +590,7 @@ document.addEventListener('leaflet-ready', () => {
     rides.forEach(drawRide);
     renderLineStats();
     renderRecords();
+
     // ハンバーガーメニューの開閉制御
     const menuToggle = $('menu-toggle');
     const menuClose = $('menu-close');
