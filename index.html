@@ -14,11 +14,20 @@
 
 <body>
   <header>
-    <h1>乗車区間・駅通過乗車率マップ</h1>
-    <p>プルダウンの総駅数に対する通過駅数の割合で乗車率を算出</p>
+    <div class="header-text">
+      <h1>乗車区間・駅通過乗車率マップ</h1>
+      <p>プルダウンの総駅数に対する通過駅数の割合で乗車率を算出</p>
+    </div>
+    <button id="menu-toggle" class="menu-toggle" aria-label="メニューを開く" aria-expanded="false">☰</button>
   </header>
   <main>
-    <aside>
+    <div id="drawer-backdrop" class="drawer-backdrop"></div>
+    <aside id="drawer-panel">
+      <div class="drawer-header">
+        <span>路線検索・記録</span>
+        <button id="menu-close" class="menu-close" aria-label="メニューを閉じる">✕</button>
+      </div>
+
       <label for="route">路線名・会社名で検索</label>
       <input id="route" placeholder="例：総武線、いわて銀河鉄道線">
       <button id="search">路線・駅候補を検索</button>

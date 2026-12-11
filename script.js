@@ -586,5 +586,41 @@ document.addEventListener('leaflet-ready', () => {
     rides.forEach(drawRide);
     renderLineStats();
     renderRecords();
+    // ハンバーガーメニューの開閉制御
+    const menuToggle = $('menu-toggle');
+    const menuClose = $('menu-close');
+    const drawerPanel = $('drawer-panel');
+    const drawerBackdrop = $('drawer-backdrop');
+
+    function openDrawer() {
+      if (!drawerPanel) return;
+      drawerPanel.classList.add('open');
+      if (drawerBackdrop) drawerBackdrop.classList.add('open');
+      if (menuToggle) menuToggle.setAttribute('aria-expanded', 'true');
+    }
+
+    function closeDrawer() {
+      if (!drawerPanel) return;
+      drawerPanel.classList.remove('open');
+      if (drawerBackdrop) drawerBackdrop.classList.remove('open');
+      if (menuToggle) menuToggle.setAttribute('aria-expanded', 'false');
+    }
+
+    if (menuToggle) menuToggle.onclick = openDrawer;
+    if (menuClose) menuClose.onclick = closeDrawer;
+    if (drawerBackdrop) drawerBackdrop.onclick = closeDrawer;
+
+    // 記録完了後や「地図で表示」押下時にスマホなら自動でメニューを閉じて地図を見せる
+    const origAddClick = $('add').onclick;
+    $('add').onclick = async () => {
+      await origAddClick();
+      if (window.innerWidth <= 768) closeDrawer();
+    };
+
+    $('records').addEventListener('click', (e) => {
+      if (e.target && e.target.textContent === '地図で表示' && window.innerWidth <= 768) {
+        closeDrawer();
+      }
+    });
   })();
 });
