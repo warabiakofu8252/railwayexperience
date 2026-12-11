@@ -92,6 +92,7 @@ document.addEventListener('leaflet-ready', () => {
       }[c]));
     }
 
+    // ★ Pythonサーバーの代わりに rail_api.js の関数を直接呼び出す
     async function overpass(query) {
       if (typeof handleLocalOverpass === 'function') {
         return await handleLocalOverpass(query);
@@ -152,6 +153,30 @@ document.addEventListener('leaflet-ready', () => {
       return best;
     }
 
+    function projectStation(st, polylines) {
+      let best = null;
+      for (const line of polylines) {
+        const n = nearestOnPolyline([st.lat, st.lon], line);
+        if (!best || n.dist < best.dist) best = {
+          ...n,
+          line
+        };
+      }
+      return best;
+    }
+
+    function sliceLine(coords, a, b) {
+      if (a.index > b.index || (a.index === b.index && a.t > b.t)) {
+        const x = a;
+        a = b;
+        b = x;
+      }
+      const out = [a.point];
+      for (let i = a.index + 1; i <= b.index; i++) out.push(coords[i]);
+      out.push(b.point);
+      return out;
+    }
+
     function orderStationsAlongPolylines(stList, polylines) {
       if (!polylines.length) return stList;
       const mainLine = polylines.reduce((a, b) => a.length >= b.length ? a : b, []);
@@ -162,50 +187,6 @@ document.addEventListener('leaflet-ready', () => {
           pos: proj.index + proj.t
         };
       }).sort((a, b) => a.pos - b.pos);
-    }
-
-    // ★ 画面に描かれた灰色のポリライン群から、選択駅間のコリドー（帯状範囲）内にある線分をそのまま抜き出して赤く塗り替える
-    function extractGraySegmentsForStations(selectedStations, grayPolylines) {
-      if (!grayPolylines.length || selectedStations.length < 2) return [];
-
-      // 隣り合う2駅を結ぶ線分に対して、点pがどのくらい近いか判定（度単位：0.0025度 ≒ 約250m）
-      function isPointNearStationLeg(pt, stA, stB) {
-        const res = nearestPointOnSegment(pt, [stA.lat, stA.lon], [stB.lat, stB.lon]);
-        // 駅間距離の15%（最大約450m、最小約220m）以内のブレを許容してカーブを拾う
-        const legSpan = Math.hypot(stB.lat - stA.lat, (stB.lon - stA.lon) * Math.cos(stA.lat * Math.PI / 180));
-        const tolerance = Math.min(0.0045, Math.max(0.0022, legSpan * 0.18));
-        return res.dist <= tolerance;
-      }
-
-      const redPolylines = [];
-
-      grayPolylines.forEach(line => {
-        let currentRun = [];
-        for (let i = 0; i < line.length; i++) {
-          const pt = line[i];
-          let matched = false;
-          for (let s = 0; s < selectedStations.length - 1; s++) {
-            if (isPointNearStationLeg(pt, selectedStations[s], selectedStations[s + 1])) {
-              matched = true;
-              break;
-            }
-          }
-
-          if (matched) {
-            currentRun.push(pt);
-          } else {
-            if (currentRun.length >= 2) {
-              redPolylines.push(currentRun);
-            }
-            currentRun = [];
-          }
-        }
-        if (currentRun.length >= 2) {
-          redPolylines.push(currentRun);
-        }
-      });
-
-      return redPolylines;
     }
 
     $('search').onclick = async () => {
@@ -401,20 +382,33 @@ document.addEventListener('leaflet-ready', () => {
       const passedIndices = [];
       for (let i = startIdx; i <= endIdx; i++) passedIndices.push(i);
 
-      const selectedStations = passedIndices.map(i => stations[i]);
-      const passedStations = selectedStations.map(st => st.name);
+      const passedStations = passedIndices.map(i => stations[i].name);
       const passedCount = passedIndices.length;
       const totalStations = dropdownTotal;
       const segmentRate = Number(((passedCount / totalStations) * 100).toFixed(1));
 
-      // ★ 画面に描かれた灰色のポリライン群から、該当駅間にある線分をそのまま抽出して赤く塗り替える
+      let paths = [];
       const base = preview.flatMap(layer => layer.getLayers()).filter(l => l instanceof L.Polyline);
-      const grayPolylines = base.map(l => l.getLatLngs().map(p => [p.lat, p.lng])).filter(c => c.length > 1);
-      let paths = extractGraySegmentsForStations(selectedStations, grayPolylines);
+      const candidates = base.map(l => l.getLatLngs().map(p => [p.lat, p.lng])).filter(c => c.length > 1);
 
-      // 灰色線自体が存在しない場合のみのフォールバック
+      if (candidates.length) {
+        const pa = projectStation(a, candidates),
+          pb = projectStation(b, candidates);
+        if (pa && pb && pa.line === pb.line && pa.dist <= 0.03 && pb.dist <= 0.03) {
+          paths = [sliceLine(pa.line, pa, pb)];
+        }
+      }
+
+      // ★ Pythonサーバーの代わりに rail_api.js の findKsjPath を直接呼び出す
+      if (!paths.length && typeof findKsjPath === 'function') {
+        try {
+          const path = await findKsjPath(a.lat, a.lon, b.lat, b.lon);
+          if (path && path.length > 1) paths = [path];
+        } catch (e) {}
+      }
+
       if (!paths.length) {
-        paths = [selectedStations.map(st => [st.lat, st.lon])];
+        paths = [passedIndices.map(i => [stations[i].lat, stations[i].lon])];
       }
 
       const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -592,7 +586,6 @@ document.addEventListener('leaflet-ready', () => {
     rides.forEach(drawRide);
     renderLineStats();
     renderRecords();
-
     // ハンバーガーメニューの開閉制御
     const menuToggle = $('menu-toggle');
     const menuClose = $('menu-close');
