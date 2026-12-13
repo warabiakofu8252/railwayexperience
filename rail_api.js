@@ -1,4 +1,4 @@
-// rail_api.js（JSONP対応 ＋ 支線分割 ＋ 新幹線／在来線 完全条件分岐版）
+// rail_api.js（JSONP対応 ＋ 支線分割 ＋ 新幹線／在来線分離 ＋ カーブ直線化防止版）
 (function () {
   'use strict';
 
@@ -47,6 +47,11 @@
   const MINI_SHINKANSEN_LINES = {
     '山形新幹線': ['奥羽本線'],
     '秋田新幹線': ['田沢湖線', '奥羽本線']
+  };
+
+  // 合併・改称された路線名のN02（令和2年度版）へのマッピング
+  const LINE_NAME_ALIASES = {
+    '京成松戸線': { lineNames: ['新京成線', '京成松戸線'], companies: ['新京成電鉄', '京成電鉄'] }
   };
 
   const GEOJSON_PATH = './N02-20_RailroadSection.geojson';
@@ -173,12 +178,15 @@
     const isJR = rawLineName.startsWith('JR');
     const cleanName = normalizeLineName(rawLineName);
 
-    // ミニ新幹線はN02上ではJR在来線(railType === '2')
+    const alias = LINE_NAME_ALIASES[cleanName];
+    if (alias) {
+      return alias.companies.some(comp => curve.company.includes(comp));
+    }
+
     if (MINI_SHINKANSEN_LINES[cleanName]) {
       return curve.railType === '2';
     }
 
-    // フル規格新幹線
     if (rawLineName.includes('新幹線')) {
       return curve.railType === '1';
     }
@@ -214,14 +222,15 @@
     return head2.length === 2 && curve.company.includes(head2);
   }
 
-  // グラフ構築（gapBridgeDist > 0 の場合のみ端点ギャップを接続＝新幹線専用）
+  // グラフ構築：toFixed(5)（約1m精度）でカーブの首や並走線での意図しない短絡を防止
+  // 行き止まり端点（次数1）同士の微小ギャップのみ gapBridgeDist で接続
   function buildGraph(curveList, gapBridgeDist = 0) {
     const nodes = new Map();
     const adj = new Map();
     const endpointSet = new Set();
 
     function getOrAddNode(lon, lat) {
-      const key = `${lon.toFixed(4)},${lat.toFixed(4)}`;
+      const key = `${lon.toFixed(5)},${lat.toFixed(5)}`;
       if (!nodes.has(key)) {
         nodes.set(key, [lat, lon]);
         adj.set(key, []);
@@ -273,15 +282,17 @@
     return { nodes, adj };
   }
 
-  // ★ 新幹線用と在来線用で探索パラメータを完全分離
+  // 新幹線用と在来線用で探索パラメータを完全分離
   function findSegmentInGraph(graph, stA, stB, isShinkansen) {
     const { nodes, adj } = graph;
     if (adj.size === 0) return null;
 
-    // 条件分岐：新幹線は長大駅間＆ホーム位置ズレ対応、在来線は元の高精度・高速設定を維持
-    const snapRadius = isShinkansen ? 0.012 : 0.0035;
-    const maxSnapRadius = isShinkansen ? 0.025 : 0.012;
-    const maxSearchDist = isShinkansen ? 3.0 : 0.5;
+    const straightDist = Math.sqrt(sqDist(stA.lat, stA.lon, stB.lat, stB.lon));
+
+    // 在来線は他路線誤爆を防ぐためスナップ半径を厳格にしつつ、探索上限は2駅間直線距離の2.8倍（最低0.25）まで許容して大回りカーブの直線化を防ぐ
+    const snapRadius = isShinkansen ? 0.012 : 0.0022;
+    const maxSnapRadius = isShinkansen ? 0.025 : 0.0055;
+    const maxSearchDist = isShinkansen ? 3.0 : Math.max(0.25, straightDist * 2.8);
 
     function candidateNodesNear(lat, lon) {
       const rSq = snapRadius * snapRadius;
@@ -364,12 +375,13 @@
 
     const cleanName = normalizeLineName(rawLineName);
     const miniTargetLines = MINI_SHINKANSEN_LINES[cleanName] || null;
-    // ミニ新幹線は在来線ルートとして扱う（カーブの多い奥羽本線・田沢湖線の精度を守るため）
+    const alias = LINE_NAME_ALIASES[cleanName] || null;
     const isFullShinkansen = rawLineName.includes('新幹線') && !miniTargetLines;
 
     const lats = targetStations.map(s => s.lat);
     const lons = targetStations.map(s => s.lon);
-    const pad = isFullShinkansen ? 0.12 : 0.04;
+    // 大きく迂回する在来線カーブがBBox外にはみ出さないよう余白を0.06に設定
+    const pad = isFullShinkansen ? 0.12 : 0.06;
     const qMinLat = Math.min(...lats) - pad;
     const qMaxLat = Math.max(...lats) + pad;
     const qMinLon = Math.min(...lons) - pad;
@@ -384,6 +396,9 @@
 
     const ownLineCurves = sameCompanyCurves.filter(c => {
       if (!c.lineName) return false;
+      if (alias) {
+        return alias.lineNames.some(name => c.lineName === name || c.lineName.includes(name));
+      }
       if (miniTargetLines) {
         return miniTargetLines.some(name => c.lineName === name || c.lineName.includes(name));
       }
@@ -393,11 +408,11 @@
       if (isFullShinkansen) {
         return c.lineName === cleanName;
       }
-      return c.lineName === cleanName || c.lineName.includes(cleanName) || cleanName.includes(c.lineName);
+      return c.lineName === cleanName || c.lineName.includes(cleanName);
     });
 
-    // ★ 条件分岐：新幹線はギャップ補完あり(0.005)、在来線・ミニ新幹線は元のままギャップ補完なし(0)
-    const gapBridge = isFullShinkansen ? 0.005 : 0;
+    // 在来線は行き止まり端点（次数1）同士のみ約120m(0.0012)で接続し、N02上の微小な線分途切れによる直線化を防ぐ
+    const gapBridge = isFullShinkansen ? 0.005 : 0.0012;
     const ownGraph = buildGraph(ownLineCurves, gapBridge);
     let companyGraph = null;
 
