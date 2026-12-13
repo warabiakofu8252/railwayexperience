@@ -1,4 +1,4 @@
-// rail_api.js（ローカルGeoJSON完結・高速軽量 ＋ 新幹線・ミニ新幹線対応版）
+// rail_api.js（JSONP対応 ＋ 支線分割 ＋ 新幹線／在来線 完全条件分岐版）
 (function () {
   'use strict';
 
@@ -173,12 +173,13 @@
     const isJR = rawLineName.startsWith('JR');
     const cleanName = normalizeLineName(rawLineName);
 
+    // ミニ新幹線はN02上ではJR在来線(railType === '2')
     if (MINI_SHINKANSEN_LINES[cleanName]) {
       return curve.railType === '2';
     }
 
-    const isShinkansen = rawLineName.includes('新幹線');
-    if (isShinkansen) {
+    // フル規格新幹線
+    if (rawLineName.includes('新幹線')) {
       return curve.railType === '1';
     }
 
@@ -213,7 +214,7 @@
     return head2.length === 2 && curve.company.includes(head2);
   }
 
-  // 軽量グラフ構築（端点ノードのみを対象に近接ギャップを高速接続）
+  // グラフ構築（gapBridgeDist > 0 の場合のみ端点ギャップを接続＝新幹線専用）
   function buildGraph(curveList, gapBridgeDist = 0) {
     const nodes = new Map();
     const adj = new Map();
@@ -230,10 +231,10 @@
 
     curveList.forEach(({ line }) => {
       if (line.length < 2) return;
-      const startKey = getOrAddNode(line[0][0], line[0][1]);
-      const endKey = getOrAddNode(line[line.length - 1][0], line[line.length - 1][1]);
-      endpointSet.add(startKey);
-      endpointSet.add(endKey);
+      if (gapBridgeDist > 0) {
+        endpointSet.add(getOrAddNode(line[0][0], line[0][1]));
+        endpointSet.add(getOrAddNode(line[line.length - 1][0], line[line.length - 1][1]));
+      }
 
       for (let i = 0; i < line.length - 1; i++) {
         const [lon1, lat1] = line[i];
@@ -247,7 +248,6 @@
       }
     });
 
-    // 線分の始点・終点（次数1の端点）同士だけを比較するため高速
     if (gapBridgeDist > 0 && endpointSet.size > 1) {
       const deadEnds = [];
       for (const id of endpointSet) {
@@ -273,10 +273,12 @@
     return { nodes, adj };
   }
 
-  function findSegmentInGraph(graph, stA, stB, isShinkansen = false) {
+  // ★ 新幹線用と在来線用で探索パラメータを完全分離
+  function findSegmentInGraph(graph, stA, stB, isShinkansen) {
     const { nodes, adj } = graph;
     if (adj.size === 0) return null;
 
+    // 条件分岐：新幹線は長大駅間＆ホーム位置ズレ対応、在来線は元の高精度・高速設定を維持
     const snapRadius = isShinkansen ? 0.012 : 0.0035;
     const maxSnapRadius = isShinkansen ? 0.025 : 0.012;
     const maxSearchDist = isShinkansen ? 3.0 : 0.5;
@@ -357,21 +359,21 @@
     return path.reverse();
   }
 
-  // ローカルGeoJSONのみで完結する高速ルート探索
   function traceLineWithCompanyFallback(curves, targetStations, rawLineName) {
     if (!curves || !curves.length || targetStations.length < 2) return null;
 
+    const cleanName = normalizeLineName(rawLineName);
+    const miniTargetLines = MINI_SHINKANSEN_LINES[cleanName] || null;
+    // ミニ新幹線は在来線ルートとして扱う（カーブの多い奥羽本線・田沢湖線の精度を守るため）
+    const isFullShinkansen = rawLineName.includes('新幹線') && !miniTargetLines;
+
     const lats = targetStations.map(s => s.lat);
     const lons = targetStations.map(s => s.lon);
-    const pad = 0.12;
+    const pad = isFullShinkansen ? 0.12 : 0.04;
     const qMinLat = Math.min(...lats) - pad;
     const qMaxLat = Math.max(...lats) + pad;
     const qMinLon = Math.min(...lons) - pad;
     const qMaxLon = Math.max(...lons) + pad;
-
-    const cleanName = normalizeLineName(rawLineName);
-    const isShinkansen = rawLineName.includes('新幹線');
-    const miniTargetLines = MINI_SHINKANSEN_LINES[cleanName] || null;
 
     const sameCompanyCurves = curves.filter(c => {
       if (c.maxLat < qMinLat || c.minLat > qMaxLat || c.maxLon < qMinLon || c.minLon > qMaxLon) {
@@ -388,13 +390,14 @@
       if (rawLineName.includes('ガーラ湯沢') && c.lineName.includes('上越')) {
         return true;
       }
-      if (isShinkansen) {
+      if (isFullShinkansen) {
         return c.lineName === cleanName;
       }
       return c.lineName === cleanName || c.lineName.includes(cleanName) || cleanName.includes(c.lineName);
     });
 
-    const gapBridge = isShinkansen ? 0.005 : 0.0015;
+    // ★ 条件分岐：新幹線はギャップ補完あり(0.005)、在来線・ミニ新幹線は元のままギャップ補完なし(0)
+    const gapBridge = isFullShinkansen ? 0.005 : 0;
     const ownGraph = buildGraph(ownLineCurves, gapBridge);
     let companyGraph = null;
 
@@ -403,13 +406,13 @@
       const stA = targetStations[i];
       const stB = targetStations[i + 1];
 
-      let seg = findSegmentInGraph(ownGraph, stA, stB, isShinkansen);
+      let seg = findSegmentInGraph(ownGraph, stA, stB, isFullShinkansen);
 
       if (!seg || seg.length < 2) {
         if (!companyGraph) {
           companyGraph = buildGraph(sameCompanyCurves, gapBridge);
         }
-        seg = findSegmentInGraph(companyGraph, stA, stB, isShinkansen);
+        seg = findSegmentInGraph(companyGraph, stA, stB, isFullShinkansen);
       }
 
       if (seg && seg.length > 0) {
