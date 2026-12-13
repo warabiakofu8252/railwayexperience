@@ -260,8 +260,8 @@
       }
     });
 
-    // 半径150m以内の線分にのみ射影点を割り込ませる（隣接駅からの誤吸着防止）
-    const SNAP_RADIUS = 0.0015;
+    // 半径10m以内の線分にのみ射影点を割り込ませる（隣接駅からの誤吸着防止）
+    const SNAP_RADIUS = 0.0001;
     targetStations.forEach((st, stIdx) => {
       segments.forEach(seg => {
         if (
