@@ -1,8 +1,7 @@
-// rail_api.js（JSONP対応 ＋ 支線分割 ＋ 国土数値情報GeoJSON高速ローカル描画版）
+// rail_api.js（JSONP対応 ＋ 支線分割 ＋ 自路線優先・同一会社のみ補完トレース版）
 (function () {
   'use strict';
 
-  // ★ 検索時に自動分割する路線マスタ
   const BRANCH_SPLIT_RULES = {
     'JR成田線': [
       {
@@ -44,13 +43,11 @@
     ]
   };
 
-  // ★ GeoJSONファイルパス（必要に応じてファイル名を変更してください）
   const GEOJSON_PATH = './N02-20_RailroadSection.geojson';
 
   const virtualLineMap = new Map();
   let currentLineStations = [];
 
-  // CORS制限を回避してHeartRails Express APIを叩くJSONPヘルパー
   function fetchHeartRailsJSONP(method, params = {}) {
     return new Promise((resolve, reject) => {
       const cbName = 'hr_cb_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
@@ -88,7 +85,6 @@
     });
   }
 
-  // 全国9エリアから全路線一覧を一括取得してキャッシュ
   let cachedAllLines = null;
   async function getAllLines() {
     if (cachedAllLines) return cachedAllLines;
@@ -107,26 +103,53 @@
     return cachedAllLines;
   }
 
-  // ★ 国土数値情報GeoJSONを1度だけ読み込んでキャッシュ
-  let cachedGeoJsonPromise = null;
-  function getRailGeoJson() {
-    if (!cachedGeoJsonPromise) {
-      cachedGeoJsonPromise = fetch(GEOJSON_PATH)
+  // GeoJSONからカーブ・路線名・事業者名・種別コードを抽出してキャッシュ
+  let cachedCurvesPromise = null;
+  function getAllRailCurves() {
+    if (!cachedCurvesPromise) {
+      cachedCurvesPromise = fetch(GEOJSON_PATH)
         .then(res => {
-          if (!res.ok) throw new Error('GeoJSONの読み込みに失敗しました');
+          if (!res.ok) throw new Error('GeoJSON読み込み失敗');
           return res.json();
+        })
+        .then(data => {
+          const curves = [];
+          (data.features || []).forEach(f => {
+            const geom = f.geometry;
+            if (!geom) return;
+            const props = f.properties || {};
+            const lineName = props.N02_003 || '';
+            const company = props.N02_004 || '';
+            const railType = props.N02_002 || ''; // '1':新幹線, '2':JR在来線, '3':公営, '4':民営, '5':三セク
+
+            const lines = geom.type === 'MultiLineString' ? geom.coordinates :
+                          geom.type === 'LineString' ? [geom.coordinates] : [];
+            lines.forEach(line => {
+              if (line.length >= 2) {
+                let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
+                for (const [lon, lat] of line) {
+                  if (lat < minLat) minLat = lat;
+                  if (lat > maxLat) maxLat = lat;
+                  if (lon < minLon) minLon = lon;
+                  if (lon > maxLon) maxLon = lon;
+                }
+                curves.push({ line, lineName, company, railType, minLat, maxLat, minLon, maxLon });
+              }
+            });
+          });
+          return curves;
         })
         .catch(err => {
           console.error(err);
-          cachedGeoJsonPromise = null;
-          return { features: [] };
+          cachedCurvesPromise = null;
+          return [];
         });
     }
-    return cachedGeoJsonPromise;
+    return cachedCurvesPromise;
   }
 
-  // ページ読み込みと同時にバックグラウンドでGeoJSONを先読み開始
-  getRailGeoJson();
+  // バックグラウンド先読み
+  getAllRailCurves();
 
   function sqDist(lat1, lon1, lat2, lon2) {
     const dLat = lat1 - lat2;
@@ -134,7 +157,6 @@
     return dLat * dLat + dLon * dLon;
   }
 
-  // HeartRailsの路線名（「JR総武線」「東武伊勢崎線」など）からGeoJSON用の路線名を抽出
   function normalizeLineName(rawName) {
     return rawName
       .replace(/^JR/, '')
@@ -142,53 +164,48 @@
       .trim();
   }
 
-  // ★ 国土数値情報GeoJSONのFeature配列から線路ネットワークを構築して最短経路をトレース
-  function traceGeoJsonPath(features, targetStations, rawLineName) {
-    if (!features || !features.length || targetStations.length < 2) return null;
+  // HeartRailsの路線名から同じ会社かどうかを判定
+  function isSameCompany(curve, rawLineName) {
+    const isJR = rawLineName.startsWith('JR');
+    const isShinkansen = rawLineName.includes('新幹線');
 
-    // 対象路線のバウンディングボックス（検索範囲の高速絞り込み用）
-    const lats = targetStations.map(s => s.lat);
-    const lons = targetStations.map(s => s.lon);
-    const pad = 0.05;
-    const minLat = Math.min(...lats) - pad;
-    const maxLat = Math.max(...lats) + pad;
-    const minLon = Math.min(...lons) - pad;
-    const maxLon = Math.max(...lons) + pad;
-
-    const cleanName = normalizeLineName(rawLineName);
-
-    // 1. まずは路線名（N02_003）が一致＆範囲内のFeatureを抽出
-    let matchedFeatures = features.filter(f => {
-      const propName = (f.properties && f.properties.N02_003) || '';
-      if (!propName) return false;
-      const isNameMatch = propName === cleanName || propName.includes(cleanName) || cleanName.includes(propName);
-      if (!isNameMatch) return false;
-
-      const coords = f.geometry && f.geometry.coordinates;
-      if (!coords || !coords[0] || !coords[0][0]) return false;
-      const [lon, lat] = coords[0][0];
-      return lat >= minLat && lat <= maxLat && lon >= minLon && lon <= maxLon;
-    });
-
-    // 2. 路線名の表記ゆれ等でヒットしない場合は、対象エリア内の全線路から探索（フォールバック）
-    if (matchedFeatures.length === 0) {
-      matchedFeatures = features.filter(f => {
-        const coords = f.geometry && f.geometry.coordinates;
-        if (!coords || !coords[0] || !coords[0][0]) return false;
-        const [lon, lat] = coords[0][0];
-        return lat >= minLat && lat <= maxLat && lon >= minLon && lon <= maxLon;
-      });
+    if (isJR) {
+      // 新幹線なら新幹線(1)、在来線ならJR在来線(2)に限定
+      if (isShinkansen) return curve.railType === '1';
+      return curve.railType === '2' || (curve.company && curve.company.includes('旅客鉄道') && curve.railType !== '1');
     }
 
-    if (matchedFeatures.length === 0) return null;
+    // 私鉄・地下鉄の会社名マッチ
+    if (rawLineName.startsWith('東京メトロ')) return curve.company.includes('東京地下鉄');
+    if (rawLineName.startsWith('都営')) return curve.company.includes('東京都');
+    if (rawLineName.startsWith('横浜市営')) return curve.company.includes('横浜市');
+    if (rawLineName.startsWith('大阪市営') || rawLineName.startsWith('Osaka Metro')) return curve.company.includes('大阪市');
+    if (rawLineName.startsWith('名古屋市営')) return curve.company.includes('名古屋市');
+    if (rawLineName.startsWith('京都市営')) return curve.company.includes('京都市');
+    if (rawLineName.startsWith('福岡市営')) return curve.company.includes('福岡市');
+    if (rawLineName.startsWith('札幌市営')) return curve.company.includes('札幌市');
+    if (rawLineName.startsWith('仙台市営')) return curve.company.includes('仙台市');
+    if (rawLineName.startsWith('神戸市営')) return curve.company.includes('神戸市');
 
-    // 座標キーでノードを統合し隣接リスト（グラフ）を構築
+    // 先頭2文字〜4文字の事業者名プレフィックスで照合（東武、西武、京成、小田急、東急、京王、京急、相鉄、名鉄、近鉄、南海、京阪、阪急、阪神、西鉄など）
+    const prefixes = ['つくばエクスプレス', 'ゆりかもめ', 'りんかい', '北総', '新京成', '東葉高速', '埼玉高速', '秩父', '関東鉄道', 'いすみ', '小湊', '銚子', '流鉄', '江ノ島', '湘南モノレール', '箱根登山', '伊豆急行', '伊豆箱根', '富士急行', 'しなの鉄道', 'えちぜん', 'のと鉄道', 'わたらせ', '阿武隈', '愛知環状', '伊勢鉄道', '一畑電車', '伊予鉄道', '井原鉄道', 'くま川'];
+    for (const p of prefixes) {
+      if (rawLineName.includes(p)) {
+        return curve.company.includes(p);
+      }
+    }
+
+    const head2 = rawLineName.slice(0, 2);
+    return head2.length === 2 && curve.company.includes(head2);
+  }
+
+  // カーブ配列からグラフを構築するヘルパー
+  function buildGraph(curveList) {
     const nodes = new Map();
     const adj = new Map();
 
     function getOrAddNode(lon, lat) {
-      // 小数点第5位（約1m精度）で丸めて端点同士を確実に接続
-      const key = `${lon.toFixed(5)},${lat.toFixed(5)}`;
+      const key = `${lon.toFixed(4)},${lat.toFixed(4)}`;
       if (!nodes.has(key)) {
         nodes.set(key, [lat, lon]);
         adj.set(key, []);
@@ -196,84 +213,152 @@
       return key;
     }
 
-    matchedFeatures.forEach(f => {
-      const geom = f.geometry;
-      if (!geom) return;
-      const lines = geom.type === 'MultiLineString' ? geom.coordinates :
-                    geom.type === 'LineString' ? [geom.coordinates] : [];
-
-      lines.forEach(line => {
-        for (let i = 0; i < line.length - 1; i++) {
-          const [lon1, lat1] = line[i];
-          const [lon2, lat2] = line[i + 1];
-          const u = getOrAddNode(lon1, lat1);
-          const v = getOrAddNode(lon2, lat2);
-          if (u === v) continue;
-          const w = Math.sqrt(sqDist(lat1, lon1, lat2, lon2));
-          adj.get(u).push({ to: v, w });
-          adj.get(v).push({ to: u, w });
-        }
-      });
+    curveList.forEach(({ line }) => {
+      for (let i = 0; i < line.length - 1; i++) {
+        const [lon1, lat1] = line[i];
+        const [lon2, lat2] = line[i + 1];
+        const u = getOrAddNode(lon1, lat1);
+        const v = getOrAddNode(lon2, lat2);
+        if (u === v) continue;
+        const w = Math.sqrt(sqDist(lat1, lon1, lat2, lon2));
+        adj.get(u).push({ to: v, w });
+        adj.get(v).push({ to: u, w });
+      }
     });
 
+    return { nodes, adj };
+  }
+
+  // 指定グラフ上で2駅間の最短カーブ経路を探索
+  function findSegmentInGraph(graph, stA, stB) {
+    const { nodes, adj } = graph;
     if (adj.size === 0) return null;
 
-    function nearestRailNode(lat, lon) {
-      let bestId = null;
-      let bestD = 0.015 * 0.015; // 約1.5km以内
+    function candidateNodesNear(lat, lon) {
+      const rSq = 0.0035 * 0.0035; // 約350m以内
+      const cands = [];
       for (const [id, p] of nodes.entries()) {
         const d = sqDist(lat, lon, p[0], p[1]);
-        if (d < bestD) {
-          bestD = d;
-          bestId = id;
+        if (d < rSq) {
+          cands.push({ id, d: Math.sqrt(d) });
         }
       }
-      return bestId;
+      if (cands.length === 0) {
+        let bestId = null, bestD = 0.012 * 0.012; // 最大1.2km以内
+        for (const [id, p] of nodes.entries()) {
+          const d = sqDist(lat, lon, p[0], p[1]);
+          if (d < bestD) { bestD = d; bestId = id; }
+        }
+        if (bestId) cands.push({ id: bestId, d: Math.sqrt(bestD) });
+      }
+      return cands;
     }
 
-    function shortestPath(startId, goalId) {
-      if (!startId || !goalId) return null;
-      if (startId === goalId) return [nodes.get(startId)];
-      const dist = new Map([[startId, 0]]);
-      const prev = new Map();
-      const visited = new Set();
-      const pq = [{ id: startId, d: 0 }];
+    const candsA = candidateNodesNear(stA.lat, stA.lon);
+    const candsB = candidateNodesNear(stB.lat, stB.lon);
+    if (!candsA.length || !candsB.length) return null;
 
-      while (pq.length > 0) {
-        pq.sort((a, b) => a.d - b.d);
-        const { id: u, d } = pq.shift();
-        if (visited.has(u)) continue;
-        visited.add(u);
-        if (u === goalId) break;
+    const goalMap = new Map(candsB.map(c => [c.id, c.d]));
+    const dist = new Map();
+    const prev = new Map();
+    const visited = new Set();
+    const pq = [];
 
-        for (const edge of (adj.get(u) || [])) {
-          if (visited.has(edge.to)) continue;
-          const nd = d + edge.w;
-          if (nd < (dist.get(edge.to) ?? Infinity)) {
-            dist.set(edge.to, nd);
-            prev.set(edge.to, u);
-            pq.push({ id: edge.to, d: nd });
-          }
+    candsA.forEach(c => {
+      dist.set(c.id, c.d);
+      pq.push({ id: c.id, d: c.d });
+    });
+
+    let bestGoal = null;
+    let bestTotal = Infinity;
+
+    while (pq.length > 0) {
+      pq.sort((a, b) => a.d - b.d);
+      const { id: u, d } = pq.shift();
+      if (visited.has(u)) continue;
+      visited.add(u);
+
+      if (goalMap.has(u)) {
+        const total = d + goalMap.get(u);
+        if (total < bestTotal) {
+          bestTotal = total;
+          bestGoal = u;
+        }
+        if (d > bestTotal) break;
+      }
+
+      if (d > 0.5) continue;
+
+      for (const edge of (adj.get(u) || [])) {
+        if (visited.has(edge.to)) continue;
+        const nd = d + edge.w;
+        if (nd < (dist.get(edge.to) ?? Infinity)) {
+          dist.set(edge.to, nd);
+          prev.set(edge.to, u);
+          pq.push({ id: edge.to, d: nd });
         }
       }
-
-      if (!prev.has(goalId)) return null;
-      const path = [];
-      let curr = goalId;
-      while (curr !== undefined) {
-        path.push(nodes.get(curr));
-        curr = prev.get(curr);
-      }
-      return path.reverse();
     }
+
+    if (!bestGoal) return null;
+    const path = [];
+    let curr = bestGoal;
+    while (curr !== undefined) {
+      path.push(nodes.get(curr));
+      curr = prev.get(curr);
+    }
+    return path.reverse();
+  }
+
+  // ★ メイン処理：
+  // 1. まず「自路線名 ＋ 同じ会社」のカーブだけで構築したグラフで探索
+  // 2. そこに乗っていない区間（上野〜日暮里、東京〜神田等）だけ「同じ会社の全路線」グラフで探索
+  function traceLineWithCompanyFallback(curves, targetStations, rawLineName) {
+    if (!curves || !curves.length || targetStations.length < 2) return null;
+
+    const lats = targetStations.map(s => s.lat);
+    const lons = targetStations.map(s => s.lon);
+    const pad = 0.04;
+    const qMinLat = Math.min(...lats) - pad;
+    const qMaxLat = Math.max(...lats) + pad;
+    const qMinLon = Math.min(...lons) - pad;
+    const qMaxLon = Math.max(...lons) + pad;
+
+    const cleanName = normalizeLineName(rawLineName);
+
+    // 同じ会社の範囲内カーブ（フォールバック用）
+    const sameCompanyCurves = curves.filter(c => {
+      if (c.maxLat < qMinLat || c.minLat > qMaxLat || c.maxLon < qMinLon || c.minLon > qMaxLon) {
+        return false;
+      }
+      return isSameCompany(c, rawLineName);
+    });
+
+    // そのうち、路線名も一致するカーブ（第1優先用）
+    const ownLineCurves = sameCompanyCurves.filter(c => {
+      if (!c.lineName) return false;
+      return c.lineName === cleanName || c.lineName.includes(cleanName) || cleanName.includes(c.lineName);
+    });
+
+    const ownGraph = buildGraph(ownLineCurves);
+    let companyGraph = null; // 必要になったときだけ遅延構築
 
     const fullCoords = [];
     for (let i = 0; i < targetStations.length - 1; i++) {
       const stA = targetStations[i];
       const stB = targetStations[i + 1];
-      const nA = nearestRailNode(stA.lat, stA.lon);
-      const nB = nearestRailNode(stB.lat, stB.lon);
-      const seg = shortestPath(nA, nB);
+
+      // ① まずは「自路線のみ」のグラフで繋がるか試す
+      let seg = findSegmentInGraph(ownGraph, stA, stB);
+
+      // ② 自路線にデータがない区間だけ「同じ会社の他路線」を使って繋ぐ
+      if (!seg || seg.length < 2) {
+        if (!companyGraph) {
+          companyGraph = buildGraph(sameCompanyCurves);
+        }
+        seg = findSegmentInGraph(companyGraph, stA, stB);
+      }
+
       if (seg && seg.length > 0) {
         if (fullCoords.length > 0) seg.shift();
         fullCoords.push(...seg);
@@ -287,7 +372,6 @@
   }
 
   window.handleLocalOverpass = async function (query) {
-    // 1. 路線検索クエリ判定
     if (query.includes('out tags;')) {
       const inputEl = document.getElementById('route');
       let keyword = inputEl ? inputEl.value.trim() : '';
@@ -320,16 +404,15 @@
       return { elements };
     }
 
-    // 2. 路線選択時の駅リスト＆線形取得
     const relMatch = query.match(/relation\(([^)]+)\)/);
     if (relMatch) {
       const vId = relMatch[1];
       const info = virtualLineMap.get(vId);
       if (!info) return { elements: [] };
 
-      const [stData, geoJson] = await Promise.all([
+      const [stData, curves] = await Promise.all([
         fetchHeartRailsJSONP('getStations', { line: info.rawName }),
-        getRailGeoJson()
+        getAllRailCurves()
       ]);
 
       let rawStations = (stData.response && stData.response.station) || [];
@@ -361,7 +444,7 @@
       }));
 
       if (currentLineStations.length >= 2) {
-        const traced = traceGeoJsonPath(geoJson.features || [], currentLineStations, info.rawName);
+        const traced = traceLineWithCompanyFallback(curves, currentLineStations, info.rawName);
 
         if (traced) {
           const fakeNodeIds = traced.map((_, i) => 900000 + i);
