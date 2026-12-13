@@ -1,4 +1,4 @@
-// rail_api.js（JSONP対応 ＋ 支線分割 ＋ N02優先＆欠損区間Overpass自動補完版）
+// rail_api.js（ローカルGeoJSON完結・高速軽量 ＋ 新幹線・ミニ新幹線対応版）
 (function () {
   'use strict';
 
@@ -43,6 +43,7 @@
     ]
   };
 
+  // ミニ新幹線が走行する在来線名のマッピング（N02上ではJR在来線扱い）
   const MINI_SHINKANSEN_LINES = {
     '山形新幹線': ['奥羽本線'],
     '秋田新幹線': ['田沢湖線', '奥羽本線']
@@ -178,8 +179,7 @@
 
     const isShinkansen = rawLineName.includes('新幹線');
     if (isShinkansen) {
-      // N02上で新幹線はrailType==='1'だが、データ不備でrailType==='2'になっている路線名一致も許容
-      return curve.railType === '1' || curve.lineName.includes('新幹線');
+      return curve.railType === '1';
     }
 
     if (isJR) {
@@ -213,9 +213,11 @@
     return head2.length === 2 && curve.company.includes(head2);
   }
 
+  // 軽量グラフ構築（端点ノードのみを対象に近接ギャップを高速接続）
   function buildGraph(curveList, gapBridgeDist = 0) {
     const nodes = new Map();
     const adj = new Map();
+    const endpointSet = new Set();
 
     function getOrAddNode(lon, lat) {
       const key = `${lon.toFixed(4)},${lat.toFixed(4)}`;
@@ -227,6 +229,12 @@
     }
 
     curveList.forEach(({ line }) => {
+      if (line.length < 2) return;
+      const startKey = getOrAddNode(line[0][0], line[0][1]);
+      const endKey = getOrAddNode(line[line.length - 1][0], line[line.length - 1][1]);
+      endpointSet.add(startKey);
+      endpointSet.add(endKey);
+
       for (let i = 0; i < line.length - 1; i++) {
         const [lon1, lat1] = line[i];
         const [lon2, lat2] = line[i + 1];
@@ -239,57 +247,24 @@
       }
     });
 
-    if (gapBridgeDist > 0 && nodes.size > 1) {
-      const allIds = Array.from(nodes.keys());
-      const compId = new Map();
-      let numComps = 0;
-
-      for (const startId of allIds) {
-        if (compId.has(startId)) continue;
-        const stack = [startId];
-        compId.set(startId, numComps);
-        while (stack.length > 0) {
-          const curr = stack.pop();
-          for (const edge of (adj.get(curr) || [])) {
-            if (!compId.has(edge.to)) {
-              compId.set(edge.to, numComps);
-              stack.push(edge.to);
-            }
-          }
+    // 線分の始点・終点（次数1の端点）同士だけを比較するため高速
+    if (gapBridgeDist > 0 && endpointSet.size > 1) {
+      const deadEnds = [];
+      for (const id of endpointSet) {
+        if ((adj.get(id) || []).length === 1) {
+          deadEnds.push({ id, pos: nodes.get(id) });
         }
-        numComps++;
       }
-
-      if (numComps > 1) {
-        const bridges = [];
-        const maxSq = gapBridgeDist * gapBridgeDist;
-        for (let i = 0; i < allIds.length; i++) {
-          const idA = allIds[i];
-          const cA = compId.get(idA);
-          const pA = nodes.get(idA);
-          for (let j = i + 1; j < allIds.length; j++) {
-            const idB = allIds[j];
-            if (cA === compId.get(idB)) continue;
-            const pB = nodes.get(idB);
-            const dSq = sqDist(pA[0], pA[1], pB[0], pB[1]);
-            if (dSq <= maxSq) {
-              bridges.push({ u: idA, v: idB, cA, cB: compId.get(idB), d: Math.sqrt(dSq) });
-            }
-          }
-        }
-
-        bridges.sort((a, b) => a.d - b.d);
-        const parent = Array.from({ length: numComps }, (_, i) => i);
-        const find = x => (parent[x] === x ? x : (parent[x] = find(parent[x])));
-
-        for (const b of bridges) {
-          const rA = find(b.cA);
-          const rB = find(b.cB);
-          if (rA !== rB) {
-            parent[rA] = rB;
-            const w = b.d * 1.5;
-            adj.get(b.u).push({ to: b.v, w });
-            adj.get(b.v).push({ to: b.u, w });
+      const maxSq = gapBridgeDist * gapBridgeDist;
+      for (let i = 0; i < deadEnds.length; i++) {
+        const a = deadEnds[i];
+        for (let j = i + 1; j < deadEnds.length; j++) {
+          const b = deadEnds[j];
+          const dSq = sqDist(a.pos[0], a.pos[1], b.pos[0], b.pos[1]);
+          if (dSq > 0 && dSq <= maxSq) {
+            const w = Math.sqrt(dSq) * 1.5;
+            adj.get(a.id).push({ to: b.id, w });
+            adj.get(b.id).push({ to: a.id, w });
           }
         }
       }
@@ -382,59 +357,8 @@
     return path.reverse();
   }
 
-  // ★ N02にデータが無い区間（例：京都〜米原間など）だけOverpass APIからピンポイントで線形を取得
-  async function fetchOsmGapSegment(stA, stB, isShinkansen) {
-    const pad = 0.08;
-    const s = Math.min(stA.lat, stB.lat) - pad;
-    const n = Math.max(stA.lat, stB.lat) + pad;
-    const w = Math.min(stA.lon, stB.lon) - pad;
-    const e = Math.max(stA.lon, stB.lon) + pad;
-
-    const filter = isShinkansen
-      ? `way["railway"="rail"]["highspeed"="yes"](${s},${w},${n},${e});`
-      : `way["railway"="rail"](${s},${w},${n},${e});`;
-    const query = `[out:json][timeout:20];(${filter});out body;>;out skel qt;`;
-
-    const urls = [
-      'https://overpass-api.de/api/interpreter',
-      'https://overpass.private.coffee/api/interpreter'
-    ];
-
-    for (const url of urls) {
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-          body: 'data=' + encodeURIComponent(query)
-        });
-        if (!res.ok) continue;
-        const data = await res.json();
-        const nodeMap = new Map();
-        const osmCurves = [];
-
-        (data.elements || []).forEach(el => {
-          if (el.type === 'node') nodeMap.set(el.id, [el.lon, el.lat]);
-        });
-        (data.elements || []).forEach(el => {
-          if (el.type === 'way' && Array.isArray(el.nodes)) {
-            const line = el.nodes.map(id => nodeMap.get(id)).filter(Boolean);
-            if (line.length >= 2) osmCurves.push({ line });
-          }
-        });
-
-        if (osmCurves.length > 0) {
-          const g = buildGraph(osmCurves, 0.005);
-          const seg = findSegmentInGraph(g, stA, stB, isShinkansen);
-          if (seg && seg.length >= 2) return seg;
-        }
-      } catch (err) {
-        console.warn('OSM補完スキップ:', err);
-      }
-    }
-    return null;
-  }
-
-  async function traceLineWithCompanyFallback(curves, targetStations, rawLineName) {
+  // ローカルGeoJSONのみで完結する高速ルート探索
+  function traceLineWithCompanyFallback(curves, targetStations, rawLineName) {
     if (!curves || !curves.length || targetStations.length < 2) return null;
 
     const lats = targetStations.map(s => s.lat);
@@ -470,7 +394,7 @@
       return c.lineName === cleanName || c.lineName.includes(cleanName) || cleanName.includes(c.lineName);
     });
 
-    const gapBridge = isShinkansen ? 0.015 : 0.002;
+    const gapBridge = isShinkansen ? 0.005 : 0.0015;
     const ownGraph = buildGraph(ownLineCurves, gapBridge);
     let companyGraph = null;
 
@@ -486,14 +410,6 @@
           companyGraph = buildGraph(sameCompanyCurves, gapBridge);
         }
         seg = findSegmentInGraph(companyGraph, stA, stB, isShinkansen);
-      }
-
-      // ★ N02にデータが無い区間（または2点だけの直線になった場合）はOverpass APIから線形を取得
-      if (!seg || seg.length <= 2) {
-        const osmSeg = await fetchOsmGapSegment(stA, stB, isShinkansen);
-        if (osmSeg && osmSeg.length > 2) {
-          seg = osmSeg;
-        }
       }
 
       if (seg && seg.length > 0) {
@@ -581,7 +497,7 @@
       }));
 
       if (currentLineStations.length >= 2) {
-        const traced = await traceLineWithCompanyFallback(curves, currentLineStations, info.rawName);
+        const traced = traceLineWithCompanyFallback(curves, currentLineStations, info.rawName);
 
         if (traced) {
           const fakeNodeIds = traced.map((_, i) => 900000 + i);
