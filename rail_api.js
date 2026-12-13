@@ -1,4 +1,4 @@
-// rail_api.js（JSONP対応 ＋ 支線分割 ＋ 新幹線トポロジー補完・ミニ新幹線対応版）
+// rail_api.js（JSONP対応 ＋ 支線分割 ＋ N02優先＆欠損区間Overpass自動補完版）
 (function () {
   'use strict';
 
@@ -43,7 +43,6 @@
     ]
   };
 
-  // ミニ新幹線が走行する在来線名のマッピング（国土数値情報N02上ではJR在来線扱い）
   const MINI_SHINKANSEN_LINES = {
     '山形新幹線': ['奥羽本線'],
     '秋田新幹線': ['田沢湖線', '奥羽本線']
@@ -109,7 +108,6 @@
     return cachedAllLines;
   }
 
-  // GeoJSONからカーブ・路線名・事業者名・種別コードを抽出してキャッシュ
   let cachedCurvesPromise = null;
   function getAllRailCurves() {
     if (!cachedCurvesPromise) {
@@ -126,7 +124,7 @@
             const props = f.properties || {};
             const lineName = props.N02_003 || '';
             const company = props.N02_004 || '';
-            const railType = props.N02_002 || ''; // '1':新幹線, '2':JR在来線, '3':公営, '4':民営, '5':三セク
+            const railType = props.N02_002 || '';
 
             const lines = geom.type === 'MultiLineString' ? geom.coordinates :
                           geom.type === 'LineString' ? [geom.coordinates] : [];
@@ -154,7 +152,6 @@
     return cachedCurvesPromise;
   }
 
-  // バックグラウンド先読み
   getAllRailCurves();
 
   function sqDist(lat1, lon1, lat2, lon2) {
@@ -171,27 +168,24 @@
       .trim();
   }
 
-  // HeartRailsの路線名から同じ会社・種別かどうかを判定
   function isSameCompany(curve, rawLineName) {
     const isJR = rawLineName.startsWith('JR');
     const cleanName = normalizeLineName(rawLineName);
 
-    // ミニ新幹線（山形・秋田）はN02上ではJR在来線(railType === '2')として収録されている
     if (MINI_SHINKANSEN_LINES[cleanName]) {
       return curve.railType === '2';
     }
 
-    // フル規格新幹線はN02上では新幹線(railType === '1')に限定
     const isShinkansen = rawLineName.includes('新幹線');
     if (isShinkansen) {
-      return curve.railType === '1';
+      // N02上で新幹線はrailType==='1'だが、データ不備でrailType==='2'になっている路線名一致も許容
+      return curve.railType === '1' || curve.lineName.includes('新幹線');
     }
 
     if (isJR) {
       return curve.railType === '2' || (curve.company && curve.company.includes('旅客鉄道') && curve.railType !== '1');
     }
 
-    // 私鉄・地下鉄の会社名マッチ
     if (rawLineName.startsWith('東京メトロ')) return curve.company.includes('東京地下鉄');
     if (rawLineName.startsWith('都営')) return curve.company.includes('東京都');
     if (rawLineName.startsWith('横浜市営')) return curve.company.includes('横浜市');
@@ -219,7 +213,6 @@
     return head2.length === 2 && curve.company.includes(head2);
   }
 
-  // カーブ配列からグラフを構築するヘルパー（分断された連結成分を最小全域木で確実に1本に繋ぐ）
   function buildGraph(curveList, gapBridgeDist = 0) {
     const nodes = new Map();
     const adj = new Map();
@@ -246,13 +239,11 @@
       }
     });
 
-    // 分断された線分グループ（連結成分）同士を距離の近い順に必ず接続する（京都〜米原間の県境・トンネル欠損対策）
     if (gapBridgeDist > 0 && nodes.size > 1) {
       const allIds = Array.from(nodes.keys());
       const compId = new Map();
       let numComps = 0;
 
-      // 現在の連結成分をDFSで色分け
       for (const startId of allIds) {
         if (compId.has(startId)) continue;
         const stack = [startId];
@@ -269,7 +260,6 @@
         numComps++;
       }
 
-      // 連結成分が2つ以上に分かれている場合、異なる成分間の最短ペアを距離順に結合（クラスカル法）
       if (numComps > 1) {
         const bridges = [];
         const maxSq = gapBridgeDist * gapBridgeDist;
@@ -308,15 +298,12 @@
     return { nodes, adj };
   }
 
-  // 指定グラフ上で2駅間の最短カーブ経路を探索
   function findSegmentInGraph(graph, stA, stB, isShinkansen = false) {
     const { nodes, adj } = graph;
     if (adj.size === 0) return null;
 
-    // 新幹線は在来線駅座標とのズレ・複数線を確実に拾うためスナップ半径を1.2kmに設定
     const snapRadius = isShinkansen ? 0.012 : 0.0035;
     const maxSnapRadius = isShinkansen ? 0.025 : 0.012;
-    // 新幹線は1駅間が長い（京都〜米原 約68km、青函トンネル区間など）ため探索上限を拡大
     const maxSearchDist = isShinkansen ? 3.0 : 0.5;
 
     function candidateNodesNear(lat, lon) {
@@ -395,8 +382,59 @@
     return path.reverse();
   }
 
-  // メイン探索処理：自路線優先 ＋ 同一会社・同種別の他路線フォールバック
-  function traceLineWithCompanyFallback(curves, targetStations, rawLineName) {
+  // ★ N02にデータが無い区間（例：京都〜米原間など）だけOverpass APIからピンポイントで線形を取得
+  async function fetchOsmGapSegment(stA, stB, isShinkansen) {
+    const pad = 0.08;
+    const s = Math.min(stA.lat, stB.lat) - pad;
+    const n = Math.max(stA.lat, stB.lat) + pad;
+    const w = Math.min(stA.lon, stB.lon) - pad;
+    const e = Math.max(stA.lon, stB.lon) + pad;
+
+    const filter = isShinkansen
+      ? `way["railway"="rail"]["highspeed"="yes"](${s},${w},${n},${e});`
+      : `way["railway"="rail"](${s},${w},${n},${e});`;
+    const query = `[out:json][timeout:20];(${filter});out body;>;out skel qt;`;
+
+    const urls = [
+      'https://overpass-api.de/api/interpreter',
+      'https://overpass.private.coffee/api/interpreter'
+    ];
+
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+          body: 'data=' + encodeURIComponent(query)
+        });
+        if (!res.ok) continue;
+        const data = await res.json();
+        const nodeMap = new Map();
+        const osmCurves = [];
+
+        (data.elements || []).forEach(el => {
+          if (el.type === 'node') nodeMap.set(el.id, [el.lon, el.lat]);
+        });
+        (data.elements || []).forEach(el => {
+          if (el.type === 'way' && Array.isArray(el.nodes)) {
+            const line = el.nodes.map(id => nodeMap.get(id)).filter(Boolean);
+            if (line.length >= 2) osmCurves.push({ line });
+          }
+        });
+
+        if (osmCurves.length > 0) {
+          const g = buildGraph(osmCurves, 0.005);
+          const seg = findSegmentInGraph(g, stA, stB, isShinkansen);
+          if (seg && seg.length >= 2) return seg;
+        }
+      } catch (err) {
+        console.warn('OSM補完スキップ:', err);
+      }
+    }
+    return null;
+  }
+
+  async function traceLineWithCompanyFallback(curves, targetStations, rawLineName) {
     if (!curves || !curves.length || targetStations.length < 2) return null;
 
     const lats = targetStations.map(s => s.lat);
@@ -411,7 +449,6 @@
     const isShinkansen = rawLineName.includes('新幹線');
     const miniTargetLines = MINI_SHINKANSEN_LINES[cleanName] || null;
 
-    // 同じ会社・種別の範囲内カーブ（フォールバック用）
     const sameCompanyCurves = curves.filter(c => {
       if (c.maxLat < qMinLat || c.minLat > qMaxLat || c.maxLon < qMinLon || c.minLon > qMaxLon) {
         return false;
@@ -419,26 +456,21 @@
       return isSameCompany(c, rawLineName);
     });
 
-    // 第1優先用：路線名一致カーブ
     const ownLineCurves = sameCompanyCurves.filter(c => {
       if (!c.lineName) return false;
-      // ミニ新幹線の場合は対応する在来線名（奥羽本線・田沢湖線）を優先
       if (miniTargetLines) {
         return miniTargetLines.some(name => c.lineName === name || c.lineName.includes(name));
       }
-      // ガーラ湯沢支線対策
       if (rawLineName.includes('ガーラ湯沢') && c.lineName.includes('上越')) {
         return true;
       }
-      // 新幹線は他路線（北陸新幹線など）が混ざらないよう厳密一致させる
       if (isShinkansen) {
         return c.lineName === cleanName;
       }
       return c.lineName === cleanName || c.lineName.includes(cleanName) || cleanName.includes(c.lineName);
     });
 
-    // 新幹線は欠損・県境ズレがあっても確実に1本に繋ぐため最大約2km(0.02度)まで最小全域木で連結
-    const gapBridge = isShinkansen ? 0.02 : 0.002;
+    const gapBridge = isShinkansen ? 0.015 : 0.002;
     const ownGraph = buildGraph(ownLineCurves, gapBridge);
     let companyGraph = null;
 
@@ -447,15 +479,21 @@
       const stA = targetStations[i];
       const stB = targetStations[i + 1];
 
-      // ① まずは「自路線のみ」のグラフで繋がるか試す
       let seg = findSegmentInGraph(ownGraph, stA, stB, isShinkansen);
 
-      // ② 自路線にデータがない区間だけ「同じ会社・種別の他路線」を使って繋ぐ
       if (!seg || seg.length < 2) {
         if (!companyGraph) {
           companyGraph = buildGraph(sameCompanyCurves, gapBridge);
         }
         seg = findSegmentInGraph(companyGraph, stA, stB, isShinkansen);
+      }
+
+      // ★ N02にデータが無い区間（または2点だけの直線になった場合）はOverpass APIから線形を取得
+      if (!seg || seg.length <= 2) {
+        const osmSeg = await fetchOsmGapSegment(stA, stB, isShinkansen);
+        if (osmSeg && osmSeg.length > 2) {
+          seg = osmSeg;
+        }
       }
 
       if (seg && seg.length > 0) {
@@ -543,7 +581,7 @@
       }));
 
       if (currentLineStations.length >= 2) {
-        const traced = traceLineWithCompanyFallback(curves, currentLineStations, info.rawName);
+        const traced = await traceLineWithCompanyFallback(curves, currentLineStations, info.rawName);
 
         if (traced) {
           const fakeNodeIds = traced.map((_, i) => 900000 + i);
