@@ -1,4 +1,4 @@
-// rail_api.js（JSONP対応 ＋ 支線分割 ＋ 新幹線・ミニ新幹線対応トレース版）
+// rail_api.js（JSONP対応 ＋ 支線分割 ＋ 新幹線トポロジー補完・ミニ新幹線対応版）
 (function () {
   'use strict';
 
@@ -181,7 +181,7 @@
       return curve.railType === '2';
     }
 
-    // フル規格新幹線はN02上では新幹線(railType === '1')に限定（JR各社を跨ぐ路線も許容）
+    // フル規格新幹線はN02上では新幹線(railType === '1')に限定
     const isShinkansen = rawLineName.includes('新幹線');
     if (isShinkansen) {
       return curve.railType === '1';
@@ -219,8 +219,8 @@
     return head2.length === 2 && curve.company.includes(head2);
   }
 
-  // カーブ配列からグラフを構築するヘルパー
-  function buildGraph(curveList) {
+  // カーブ配列からグラフを構築するヘルパー（分断された連結成分を最小全域木で確実に1本に繋ぐ）
+  function buildGraph(curveList, gapBridgeDist = 0) {
     const nodes = new Map();
     const adj = new Map();
 
@@ -246,6 +246,65 @@
       }
     });
 
+    // 分断された線分グループ（連結成分）同士を距離の近い順に必ず接続する（京都〜米原間の県境・トンネル欠損対策）
+    if (gapBridgeDist > 0 && nodes.size > 1) {
+      const allIds = Array.from(nodes.keys());
+      const compId = new Map();
+      let numComps = 0;
+
+      // 現在の連結成分をDFSで色分け
+      for (const startId of allIds) {
+        if (compId.has(startId)) continue;
+        const stack = [startId];
+        compId.set(startId, numComps);
+        while (stack.length > 0) {
+          const curr = stack.pop();
+          for (const edge of (adj.get(curr) || [])) {
+            if (!compId.has(edge.to)) {
+              compId.set(edge.to, numComps);
+              stack.push(edge.to);
+            }
+          }
+        }
+        numComps++;
+      }
+
+      // 連結成分が2つ以上に分かれている場合、異なる成分間の最短ペアを距離順に結合（クラスカル法）
+      if (numComps > 1) {
+        const bridges = [];
+        const maxSq = gapBridgeDist * gapBridgeDist;
+        for (let i = 0; i < allIds.length; i++) {
+          const idA = allIds[i];
+          const cA = compId.get(idA);
+          const pA = nodes.get(idA);
+          for (let j = i + 1; j < allIds.length; j++) {
+            const idB = allIds[j];
+            if (cA === compId.get(idB)) continue;
+            const pB = nodes.get(idB);
+            const dSq = sqDist(pA[0], pA[1], pB[0], pB[1]);
+            if (dSq <= maxSq) {
+              bridges.push({ u: idA, v: idB, cA, cB: compId.get(idB), d: Math.sqrt(dSq) });
+            }
+          }
+        }
+
+        bridges.sort((a, b) => a.d - b.d);
+        const parent = Array.from({ length: numComps }, (_, i) => i);
+        const find = x => (parent[x] === x ? x : (parent[x] = find(parent[x])));
+
+        for (const b of bridges) {
+          const rA = find(b.cA);
+          const rB = find(b.cB);
+          if (rA !== rB) {
+            parent[rA] = rB;
+            const w = b.d * 1.5;
+            adj.get(b.u).push({ to: b.v, w });
+            adj.get(b.v).push({ to: b.u, w });
+          }
+        }
+      }
+    }
+
     return { nodes, adj };
   }
 
@@ -254,11 +313,11 @@
     const { nodes, adj } = graph;
     if (adj.size === 0) return null;
 
-    // 新幹線は在来線ホーム座標とのズレが大きいためスナップ半径を拡大（約800m / 最大2km）
-    const snapRadius = isShinkansen ? 0.008 : 0.0035;
-    const maxSnapRadius = isShinkansen ? 0.02 : 0.012;
-    // 新幹線は1駅間が長い（青函トンネル区間など約75km≒0.8度超）ため探索打ち切り上限を拡大
-    const maxSearchDist = isShinkansen ? 2.5 : 0.5;
+    // 新幹線は在来線駅座標とのズレ・複数線を確実に拾うためスナップ半径を1.2kmに設定
+    const snapRadius = isShinkansen ? 0.012 : 0.0035;
+    const maxSnapRadius = isShinkansen ? 0.025 : 0.012;
+    // 新幹線は1駅間が長い（京都〜米原 約68km、青函トンネル区間など）ため探索上限を拡大
+    const maxSearchDist = isShinkansen ? 3.0 : 0.5;
 
     function candidateNodesNear(lat, lon) {
       const rSq = snapRadius * snapRadius;
@@ -342,7 +401,7 @@
 
     const lats = targetStations.map(s => s.lat);
     const lons = targetStations.map(s => s.lon);
-    const pad = 0.08;
+    const pad = 0.12;
     const qMinLat = Math.min(...lats) - pad;
     const qMaxLat = Math.max(...lats) + pad;
     const qMinLon = Math.min(...lons) - pad;
@@ -371,10 +430,16 @@
       if (rawLineName.includes('ガーラ湯沢') && c.lineName.includes('上越')) {
         return true;
       }
+      // 新幹線は他路線（北陸新幹線など）が混ざらないよう厳密一致させる
+      if (isShinkansen) {
+        return c.lineName === cleanName;
+      }
       return c.lineName === cleanName || c.lineName.includes(cleanName) || cleanName.includes(c.lineName);
     });
 
-    const ownGraph = buildGraph(ownLineCurves);
+    // 新幹線は欠損・県境ズレがあっても確実に1本に繋ぐため最大約2km(0.02度)まで最小全域木で連結
+    const gapBridge = isShinkansen ? 0.02 : 0.002;
+    const ownGraph = buildGraph(ownLineCurves, gapBridge);
     let companyGraph = null;
 
     const fullCoords = [];
@@ -388,7 +453,7 @@
       // ② 自路線にデータがない区間だけ「同じ会社・種別の他路線」を使って繋ぐ
       if (!seg || seg.length < 2) {
         if (!companyGraph) {
-          companyGraph = buildGraph(sameCompanyCurves);
+          companyGraph = buildGraph(sameCompanyCurves, gapBridge);
         }
         seg = findSegmentInGraph(companyGraph, stA, stB, isShinkansen);
       }
