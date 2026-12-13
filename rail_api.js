@@ -1,4 +1,4 @@
-// rail_api.js（JSONP対応 ＋ 支線分割 ＋ 起点駅補完 ＋ 線分射影吸着・同一会社補完トレース版）
+// rail_api.js（JSONP対応 ＋ 支線分割 ＋ 起点駅補完 ＋ 線分射影吸着・同一会社補完 ＋ 駅丸への直線延長版）
 (function () {
   'use strict';
 
@@ -260,8 +260,8 @@
       }
     });
 
-    // 半径10m以内の線分にのみ射影点を割り込ませる（隣接駅からの誤吸着防止）
-    const SNAP_RADIUS = 0.0001;
+    // 半径300m以内の線分に射影点を割り込ませる
+    const SNAP_RADIUS = 0.003;
     targetStations.forEach((st, stIdx) => {
       segments.forEach(seg => {
         if (
@@ -306,6 +306,24 @@
       });
 
       addBidirectionalEdge(prevKey, endKey);
+    });
+
+    // 300m以内に吸着点がない駅でも、1.5km以内に線路があれば最も近いノードへ橋渡しできるようにする
+    targetStations.forEach((st, stIdx) => {
+      if (stationSnapNodes[stIdx].length === 0) {
+        let bestId = null;
+        let bestD = 0.015;
+        for (const [id, p] of nodes.entries()) {
+          const d = Math.sqrt(sqDist(st.lat, st.lon, p[0], p[1]));
+          if (d < bestD) {
+            bestD = d;
+            bestId = id;
+          }
+        }
+        if (bestId) {
+          stationSnapNodes[stIdx].push({ id: bestId, d: bestD });
+        }
+      }
     });
 
     return { nodes, adj, stationSnapNodes };
@@ -409,6 +427,9 @@
 
     const fullCoords = [];
     for (let i = 0; i < targetStations.length - 1; i++) {
+      const stA = targetStations[i];
+      const stB = targetStations[i + 1];
+
       // ① 自路線のみで探索
       let seg = findSegmentInGraph(ownGraph, i, i + 1);
 
@@ -421,11 +442,21 @@
       }
 
       if (seg && seg.length > 0) {
+        // 届かないところから駅の丸（[stA.lat, stA.lon] / [stB.lat, stB.lon]）まで直線で無理やり伸ばす
+        const firstPt = seg[0];
+        if (sqDist(stA.lat, stA.lon, firstPt[0], firstPt[1]) > 1e-10) {
+          seg.unshift([stA.lat, stA.lon]);
+        }
+        const lastPt = seg[seg.length - 1];
+        if (sqDist(stB.lat, stB.lon, lastPt[0], lastPt[1]) > 1e-10) {
+          seg.push([stB.lat, stB.lon]);
+        }
+
         if (fullCoords.length > 0) seg.shift();
         fullCoords.push(...seg);
       } else {
-        if (fullCoords.length === 0) fullCoords.push([targetStations[i].lat, targetStations[i].lon]);
-        fullCoords.push([targetStations[i + 1].lat, targetStations[i + 1].lon]);
+        if (fullCoords.length === 0) fullCoords.push([stA.lat, stA.lon]);
+        fullCoords.push([stB.lat, stB.lon]);
       }
     }
 
