@@ -49,11 +49,6 @@
     '秋田新幹線': ['田沢湖線', '奥羽本線']
   };
 
-  // 合併・改称された路線名のN02（令和2年度版）へのマッピング
-  const LINE_NAME_ALIASES = {
-    '京成松戸線': { lineNames: ['新京成線', '京成松戸線'], companies: ['新京成電鉄', '京成電鉄'] }
-  };
-
   const GEOJSON_PATH = './N02-20_RailroadSection.geojson';
 
   const virtualLineMap = new Map();
