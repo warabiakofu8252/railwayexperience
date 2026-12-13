@@ -1,4 +1,4 @@
-// rail_api.js（JSONP対応 ＋ 支線分割 ＋ 自路線優先・同一会社のみ補完トレース版）
+// rail_api.js（JSONP対応 ＋ 支線分割 ＋ 新幹線・ミニ新幹線対応トレース版）
 (function () {
   'use strict';
 
@@ -41,6 +41,12 @@
         stations: ['安善', '武蔵白石', '大川']
       }
     ]
+  };
+
+  // ミニ新幹線が走行する在来線名のマッピング（国土数値情報N02上ではJR在来線扱い）
+  const MINI_SHINKANSEN_LINES = {
+    '山形新幹線': ['奥羽本線'],
+    '秋田新幹線': ['田沢湖線', '奥羽本線']
   };
 
   const GEOJSON_PATH = './N02-20_RailroadSection.geojson';
@@ -161,17 +167,27 @@
     return rawName
       .replace(/^JR/, '')
       .replace(/（.*?）/g, '')
+      .replace(/\(.*?\)/g, '')
       .trim();
   }
 
-  // HeartRailsの路線名から同じ会社かどうかを判定
+  // HeartRailsの路線名から同じ会社・種別かどうかを判定
   function isSameCompany(curve, rawLineName) {
     const isJR = rawLineName.startsWith('JR');
+    const cleanName = normalizeLineName(rawLineName);
+
+    // ミニ新幹線（山形・秋田）はN02上ではJR在来線(railType === '2')として収録されている
+    if (MINI_SHINKANSEN_LINES[cleanName]) {
+      return curve.railType === '2';
+    }
+
+    // フル規格新幹線はN02上では新幹線(railType === '1')に限定（JR各社を跨ぐ路線も許容）
     const isShinkansen = rawLineName.includes('新幹線');
+    if (isShinkansen) {
+      return curve.railType === '1';
+    }
 
     if (isJR) {
-      // 新幹線なら新幹線(1)、在来線ならJR在来線(2)に限定
-      if (isShinkansen) return curve.railType === '1';
       return curve.railType === '2' || (curve.company && curve.company.includes('旅客鉄道') && curve.railType !== '1');
     }
 
@@ -187,8 +203,12 @@
     if (rawLineName.startsWith('仙台市営')) return curve.company.includes('仙台市');
     if (rawLineName.startsWith('神戸市営')) return curve.company.includes('神戸市');
 
-    // 先頭2文字〜4文字の事業者名プレフィックスで照合（東武、西武、京成、小田急、東急、京王、京急、相鉄、名鉄、近鉄、南海、京阪、阪急、阪神、西鉄など）
-    const prefixes = ['つくばエクスプレス', 'ゆりかもめ', 'りんかい', '北総', '新京成', '東葉高速', '埼玉高速', '秩父', '関東鉄道', 'いすみ', '小湊', '銚子', '流鉄', '江ノ島', '湘南モノレール', '箱根登山', '伊豆急行', '伊豆箱根', '富士急行', 'しなの鉄道', 'えちぜん', 'のと鉄道', 'わたらせ', '阿武隈', '愛知環状', '伊勢鉄道', '一畑電車', '伊予鉄道', '井原鉄道', 'くま川'];
+    const prefixes = [
+      'つくばエクスプレス', 'ゆりかもめ', 'りんかい', '北総', '新京成', '東葉高速', '埼玉高速',
+      '秩父', '関東鉄道', 'いすみ', '小湊', '銚子', '流鉄', '江ノ島', '湘南モノレール',
+      '箱根登山', '伊豆急行', '伊豆箱根', '富士急行', 'しなの鉄道', 'えちぜん', 'のと鉄道',
+      'わたらせ', '阿武隈', '愛知環状', '伊勢鉄道', '一畑電車', '伊予鉄道', '井原鉄道', 'くま川'
+    ];
     for (const p of prefixes) {
       if (rawLineName.includes(p)) {
         return curve.company.includes(p);
@@ -230,12 +250,18 @@
   }
 
   // 指定グラフ上で2駅間の最短カーブ経路を探索
-  function findSegmentInGraph(graph, stA, stB) {
+  function findSegmentInGraph(graph, stA, stB, isShinkansen = false) {
     const { nodes, adj } = graph;
     if (adj.size === 0) return null;
 
+    // 新幹線は在来線ホーム座標とのズレが大きいためスナップ半径を拡大（約800m / 最大2km）
+    const snapRadius = isShinkansen ? 0.008 : 0.0035;
+    const maxSnapRadius = isShinkansen ? 0.02 : 0.012;
+    // 新幹線は1駅間が長い（青函トンネル区間など約75km≒0.8度超）ため探索打ち切り上限を拡大
+    const maxSearchDist = isShinkansen ? 2.5 : 0.5;
+
     function candidateNodesNear(lat, lon) {
-      const rSq = 0.0035 * 0.0035; // 約350m以内
+      const rSq = snapRadius * snapRadius;
       const cands = [];
       for (const [id, p] of nodes.entries()) {
         const d = sqDist(lat, lon, p[0], p[1]);
@@ -244,7 +270,7 @@
         }
       }
       if (cands.length === 0) {
-        let bestId = null, bestD = 0.012 * 0.012; // 最大1.2km以内
+        let bestId = null, bestD = maxSnapRadius * maxSnapRadius;
         for (const [id, p] of nodes.entries()) {
           const d = sqDist(lat, lon, p[0], p[1]);
           if (d < bestD) { bestD = d; bestId = id; }
@@ -287,7 +313,7 @@
         if (d > bestTotal) break;
       }
 
-      if (d > 0.5) continue;
+      if (d > maxSearchDist) continue;
 
       for (const edge of (adj.get(u) || [])) {
         if (visited.has(edge.to)) continue;
@@ -310,23 +336,23 @@
     return path.reverse();
   }
 
-  // ★ メイン処理：
-  // 1. まず「自路線名 ＋ 同じ会社」のカーブだけで構築したグラフで探索
-  // 2. そこに乗っていない区間（上野〜日暮里、東京〜神田等）だけ「同じ会社の全路線」グラフで探索
+  // メイン探索処理：自路線優先 ＋ 同一会社・同種別の他路線フォールバック
   function traceLineWithCompanyFallback(curves, targetStations, rawLineName) {
     if (!curves || !curves.length || targetStations.length < 2) return null;
 
     const lats = targetStations.map(s => s.lat);
     const lons = targetStations.map(s => s.lon);
-    const pad = 0.04;
+    const pad = 0.08;
     const qMinLat = Math.min(...lats) - pad;
     const qMaxLat = Math.max(...lats) + pad;
     const qMinLon = Math.min(...lons) - pad;
     const qMaxLon = Math.max(...lons) + pad;
 
     const cleanName = normalizeLineName(rawLineName);
+    const isShinkansen = rawLineName.includes('新幹線');
+    const miniTargetLines = MINI_SHINKANSEN_LINES[cleanName] || null;
 
-    // 同じ会社の範囲内カーブ（フォールバック用）
+    // 同じ会社・種別の範囲内カーブ（フォールバック用）
     const sameCompanyCurves = curves.filter(c => {
       if (c.maxLat < qMinLat || c.minLat > qMaxLat || c.maxLon < qMinLon || c.minLon > qMaxLon) {
         return false;
@@ -334,14 +360,22 @@
       return isSameCompany(c, rawLineName);
     });
 
-    // そのうち、路線名も一致するカーブ（第1優先用）
+    // 第1優先用：路線名一致カーブ
     const ownLineCurves = sameCompanyCurves.filter(c => {
       if (!c.lineName) return false;
+      // ミニ新幹線の場合は対応する在来線名（奥羽本線・田沢湖線）を優先
+      if (miniTargetLines) {
+        return miniTargetLines.some(name => c.lineName === name || c.lineName.includes(name));
+      }
+      // ガーラ湯沢支線対策
+      if (rawLineName.includes('ガーラ湯沢') && c.lineName.includes('上越')) {
+        return true;
+      }
       return c.lineName === cleanName || c.lineName.includes(cleanName) || cleanName.includes(c.lineName);
     });
 
     const ownGraph = buildGraph(ownLineCurves);
-    let companyGraph = null; // 必要になったときだけ遅延構築
+    let companyGraph = null;
 
     const fullCoords = [];
     for (let i = 0; i < targetStations.length - 1; i++) {
@@ -349,14 +383,14 @@
       const stB = targetStations[i + 1];
 
       // ① まずは「自路線のみ」のグラフで繋がるか試す
-      let seg = findSegmentInGraph(ownGraph, stA, stB);
+      let seg = findSegmentInGraph(ownGraph, stA, stB, isShinkansen);
 
-      // ② 自路線にデータがない区間だけ「同じ会社の他路線」を使って繋ぐ
+      // ② 自路線にデータがない区間だけ「同じ会社・種別の他路線」を使って繋ぐ
       if (!seg || seg.length < 2) {
         if (!companyGraph) {
           companyGraph = buildGraph(sameCompanyCurves);
         }
-        seg = findSegmentInGraph(companyGraph, stA, stB);
+        seg = findSegmentInGraph(companyGraph, stA, stB, isShinkansen);
       }
 
       if (seg && seg.length > 0) {
