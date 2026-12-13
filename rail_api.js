@@ -1,4 +1,4 @@
-// rail_api.js（JSONP対応・完全オンライン通信 ＋ 支線分割 ＋ 線路カーブ自動トレース版）
+// rail_api.js（JSONP対応 ＋ 支線分割 ＋ 国土数値情報GeoJSON高速ローカル描画版）
 (function () {
   'use strict';
 
@@ -43,6 +43,9 @@
       }
     ]
   };
+
+  // ★ GeoJSONファイルパス（必要に応じてファイル名を変更してください）
+  const GEOJSON_PATH = './N02-20_RailroadSection.geojson';
 
   const virtualLineMap = new Map();
   let currentLineStations = [];
@@ -104,23 +107,26 @@
     return cachedAllLines;
   }
 
-  async function fetchOverpassWays(query) {
-    const urls = [
-      'https://overpass-api.de/api/interpreter',
-      'https://overpass.private.coffee/api/interpreter'
-    ];
-    for (const url of urls) {
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-          body: 'data=' + encodeURIComponent(query)
+  // ★ 国土数値情報GeoJSONを1度だけ読み込んでキャッシュ
+  let cachedGeoJsonPromise = null;
+  function getRailGeoJson() {
+    if (!cachedGeoJsonPromise) {
+      cachedGeoJsonPromise = fetch(GEOJSON_PATH)
+        .then(res => {
+          if (!res.ok) throw new Error('GeoJSONの読み込みに失敗しました');
+          return res.json();
+        })
+        .catch(err => {
+          console.error(err);
+          cachedGeoJsonPromise = null;
+          return { features: [] };
         });
-        if (res.ok) return await res.json();
-      } catch (e) {}
     }
-    return { elements: [] };
+    return cachedGeoJsonPromise;
   }
+
+  // ページ読み込みと同時にバックグラウンドでGeoJSONを先読み開始
+  getRailGeoJson();
 
   function sqDist(lat1, lon1, lat2, lon2) {
     const dLat = lat1 - lat2;
@@ -128,38 +134,94 @@
     return dLat * dLat + dLon * dLon;
   }
 
-  function traceRailwayPath(elements, targetStations) {
+  // HeartRailsの路線名（「JR総武線」「東武伊勢崎線」など）からGeoJSON用の路線名を抽出
+  function normalizeLineName(rawName) {
+    return rawName
+      .replace(/^JR/, '')
+      .replace(/（.*?）/g, '')
+      .trim();
+  }
+
+  // ★ 国土数値情報GeoJSONのFeature配列から線路ネットワークを構築して最短経路をトレース
+  function traceGeoJsonPath(features, targetStations, rawLineName) {
+    if (!features || !features.length || targetStations.length < 2) return null;
+
+    // 対象路線のバウンディングボックス（検索範囲の高速絞り込み用）
+    const lats = targetStations.map(s => s.lat);
+    const lons = targetStations.map(s => s.lon);
+    const pad = 0.05;
+    const minLat = Math.min(...lats) - pad;
+    const maxLat = Math.max(...lats) + pad;
+    const minLon = Math.min(...lons) - pad;
+    const maxLon = Math.max(...lons) + pad;
+
+    const cleanName = normalizeLineName(rawLineName);
+
+    // 1. まずは路線名（N02_003）が一致＆範囲内のFeatureを抽出
+    let matchedFeatures = features.filter(f => {
+      const propName = (f.properties && f.properties.N02_003) || '';
+      if (!propName) return false;
+      const isNameMatch = propName === cleanName || propName.includes(cleanName) || cleanName.includes(propName);
+      if (!isNameMatch) return false;
+
+      const coords = f.geometry && f.geometry.coordinates;
+      if (!coords || !coords[0] || !coords[0][0]) return false;
+      const [lon, lat] = coords[0][0];
+      return lat >= minLat && lat <= maxLat && lon >= minLon && lon <= maxLon;
+    });
+
+    // 2. 路線名の表記ゆれ等でヒットしない場合は、対象エリア内の全線路から探索（フォールバック）
+    if (matchedFeatures.length === 0) {
+      matchedFeatures = features.filter(f => {
+        const coords = f.geometry && f.geometry.coordinates;
+        if (!coords || !coords[0] || !coords[0][0]) return false;
+        const [lon, lat] = coords[0][0];
+        return lat >= minLat && lat <= maxLat && lon >= minLon && lon <= maxLon;
+      });
+    }
+
+    if (matchedFeatures.length === 0) return null;
+
+    // 座標キーでノードを統合し隣接リスト（グラフ）を構築
     const nodes = new Map();
     const adj = new Map();
 
-    elements.forEach(el => {
-      if (el.type === 'node') nodes.set(el.id, [el.lat, el.lon]);
-    });
+    function getOrAddNode(lon, lat) {
+      // 小数点第5位（約1m精度）で丸めて端点同士を確実に接続
+      const key = `${lon.toFixed(5)},${lat.toFixed(5)}`;
+      if (!nodes.has(key)) {
+        nodes.set(key, [lat, lon]);
+        adj.set(key, []);
+      }
+      return key;
+    }
 
-    elements.forEach(el => {
-      if (el.type === 'way' && Array.isArray(el.nodes)) {
-        for (let i = 0; i < el.nodes.length - 1; i++) {
-          const u = el.nodes[i];
-          const v = el.nodes[i + 1];
-          const pu = nodes.get(u);
-          const pv = nodes.get(v);
-          if (!pu || !pv) continue;
-          const w = Math.sqrt(sqDist(pu[0], pu[1], pv[0], pv[1]));
-          if (!adj.has(u)) adj.set(u, []);
-          if (!adj.has(v)) adj.set(v, []);
+    matchedFeatures.forEach(f => {
+      const geom = f.geometry;
+      if (!geom) return;
+      const lines = geom.type === 'MultiLineString' ? geom.coordinates :
+                    geom.type === 'LineString' ? [geom.coordinates] : [];
+
+      lines.forEach(line => {
+        for (let i = 0; i < line.length - 1; i++) {
+          const [lon1, lat1] = line[i];
+          const [lon2, lat2] = line[i + 1];
+          const u = getOrAddNode(lon1, lat1);
+          const v = getOrAddNode(lon2, lat2);
+          if (u === v) continue;
+          const w = Math.sqrt(sqDist(lat1, lon1, lat2, lon2));
           adj.get(u).push({ to: v, w });
           adj.get(v).push({ to: u, w });
         }
-      }
+      });
     });
 
     if (adj.size === 0) return null;
 
     function nearestRailNode(lat, lon) {
       let bestId = null;
-      let bestD = 0.005 * 0.005;
-      for (const id of adj.keys()) {
-        const p = nodes.get(id);
+      let bestD = 0.015 * 0.015; // 約1.5km以内
+      for (const [id, p] of nodes.entries()) {
         const d = sqDist(lat, lon, p[0], p[1]);
         if (d < bestD) {
           bestD = d;
@@ -225,7 +287,7 @@
   }
 
   window.handleLocalOverpass = async function (query) {
-    // 1. 路線検索クエリ判定（input#route の値を直接優先参照しつつクエリからも抽出）
+    // 1. 路線検索クエリ判定
     if (query.includes('out tags;')) {
       const inputEl = document.getElementById('route');
       let keyword = inputEl ? inputEl.value.trim() : '';
@@ -265,7 +327,11 @@
       const info = virtualLineMap.get(vId);
       if (!info) return { elements: [] };
 
-      const stData = await fetchHeartRailsJSONP('getStations', { line: info.rawName });
+      const [stData, geoJson] = await Promise.all([
+        fetchHeartRailsJSONP('getStations', { line: info.rawName }),
+        getRailGeoJson()
+      ]);
+
       let rawStations = (stData.response && stData.response.station) || [];
 
       if (info.stationOrder) {
@@ -295,12 +361,7 @@
       }));
 
       if (currentLineStations.length >= 2) {
-        const lats = currentLineStations.map(e => e.lat);
-        const lons = currentLineStations.map(e => e.lon);
-        const pad = 0.02;
-        const railQuery = `[out:json][timeout:20];way["railway"~"^(rail|subway|light_rail|monorail|tram)$"](${Math.min(...lats) - pad},${Math.min(...lons) - pad},${Math.max(...lats) + pad},${Math.max(...lons) + pad});(._;>;);out body;`;
-        const railData = await fetchOverpassWays(railQuery);
-        const traced = traceRailwayPath(railData.elements || [], currentLineStations);
+        const traced = traceGeoJsonPath(geoJson.features || [], currentLineStations, info.rawName);
 
         if (traced) {
           const fakeNodeIds = traced.map((_, i) => 900000 + i);
